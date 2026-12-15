@@ -1,13 +1,64 @@
 import streamlit as st
 from google import genai
 from google.genai import types
+from PIL import Image
+from pypdf import PdfReader
+import io
+import json
+import re
 
 st.set_page_config(page_title="CTET Score Checker", page_icon="📝", layout="centered")
 
 st.title("📝 CTET Official OMR & Answer Key Score Checker")
-st.write("अपनी OMR शीट, भाषा (Language-1 & 2) और ऑफिशियल Answer Key PDF चुनें और तुरंत अपना स्कोर जानें।")
+st.write("अपना Set, भाषा, OMR शीट और ऑफिशियल Answer Key PDF चुनें — 100% सटीक स्कोर जानें।")
 
 API_KEY = st.secrets.get("GEMINI_API_KEY", "")
+
+MULTI_ANS_MAP = {
+    "1": {1}, "2": {2}, "3": {3}, "4": {4},
+    "A": {1, 2}, "B": {1, 3}, "C": {1, 4},
+    "D": {2, 3}, "E": {2, 4}, "F": {3, 4},
+    "Z": {1, 2, 3, 4}, "9": {1, 2, 3, 4}
+}
+
+def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang1_code, lang2_code):
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    paper_tag = "PAPER-I-" if "Paper-1" in paper_type else "PAPER-II-"
+    ans_dict = {}
+
+    for page in reader.pages:
+        text = page.extract_text() or ""
+        header_lines = "\n".join(text.splitlines()[:4])
+        if f"Set :- {set_code}" not in header_lines and f"Set:- {set_code}" not in header_lines:
+            continue
+        if paper_tag not in header_lines:
+            continue
+
+        pairs = re.findall(r'\|\s*(\d{1,3})\s+([1-4A-FZ9])\s*(?=\|)', text)
+        if not pairs:
+            pairs = re.findall(r'\b(\d{1,3})\s+([1-4A-FZ9])\b', text)
+
+        is_main = "MAIN" in header_lines
+        is_p2_sub = False
+        if "Paper-2" in paper_type:
+            if "Mathematics" in subject_name and ("MATH" in header_lines.upper() or "SCIENCE" in header_lines.upper()):
+                is_p2_sub = True
+            elif "Social" in subject_name and ("SOCIAL" in header_lines.upper()):
+                is_p2_sub = True
+
+        is_lang1 = f"-{lang1_code}-" in header_lines
+        is_lang2 = f"-{lang2_code}-" in header_lines
+
+        for q_str, val in pairs:
+            q = int(q_str)
+            if (is_main or is_p2_sub) and 1 <= q <= 90:
+                ans_dict[q] = val
+            if is_lang1 and 91 <= q <= 120:
+                ans_dict[q] = val
+            if is_lang2 and 121 <= q <= 150:
+                ans_dict[q] = val
+
+    return ans_dict
 
 if "paper" not in st.session_state:
     st.session_state.paper = None
@@ -23,6 +74,9 @@ with col2:
 if st.session_state.paper:
     st.divider()
     st.subheader(f"🔹 {st.session_state.paper} स्कोर कैलकुलेटर")
+
+    set_options = [chr(i) for i in range(65, 91)]
+    set_code = st.selectbox("📑 Question Booklet का Set Code चुनें (OMR पर लिखा कोड):", set_options, index=0)
 
     paper2_subject = None
     if st.session_state.paper == "Paper-2 (Class 6 to 8)":
@@ -51,7 +105,7 @@ if st.session_state.paper:
     ans_pdf = st.file_uploader("1️⃣ Official Answer Key PDF अटैच करें (सभी सेट और भाषाओं वाली)", type=["pdf"])
     omr_file = st.file_uploader("2️⃣ छात्र की OMR कॉपी अटैच करें (PDF या साफ फोटो)", type=["pdf", "jpg", "jpeg", "png"])
 
-    if st.button("🔍 स्कोर चेक करें (Analyze & Calculate)", type="primary"):
+    if st.button("🔍 सटीक स्कोर चेक करें (Analyze & Calculate)", type="primary"):
         if not API_KEY:
             st.error("कृपया Streamlit Settings में GEMINI_API_KEY सेट करें।")
         elif lang1 == lang2:
@@ -59,53 +113,129 @@ if st.session_state.paper:
         elif not ans_pdf or not omr_file:
             st.warning("कृपया Answer Key PDF और OMR शीट दोनों फाइलें अपलोड करें।")
         else:
-            with st.spinner("OMR शीट और Answer Key का मिलान हो रहा है, कृपया प्रतीक्षा करें..."):
+            with st.spinner("Answer Key और OMR के 150 गोलों का सटीक मिलान हो रहा है..."):
                 try:
-                    client = genai.Client(api_key=API_KEY)
-                    
                     ans_bytes = ans_pdf.read()
                     omr_bytes = omr_file.read()
+
+                    clean_subject = paper2_subject.split(" (")[0] if paper2_subject else "Mathematics & EVS"
+                    clean_lang1 = lang1.split(" (")[0]
+                    lang1_code = lang1.split("(")[1].replace(")", "")
+                    clean_lang2 = lang2.split(" (")[0]
+                    lang2_code = lang2.split("(")[1].replace(")", "")
+
+                    official_answers = extract_answers_from_pdf(
+                        ans_bytes, set_code, st.session_state.paper, clean_subject, lang1_code, lang2_code
+                    )
+
+                    client = genai.Client(api_key=API_KEY)
                     omr_mime = "application/pdf" if omr_file.name.lower().endswith(".pdf") else "image/jpeg"
 
-                    clean_subject = paper2_subject.split(" (")[0] if paper2_subject else ""
-                    clean_lang1 = lang1.split(" (")[0]
-                    clean_lang2 = lang2.split(" (")[0]
+                    if len(official_answers) < 140:
+                        key_prompt = f"""
+                        Extract exact official answers for Set '{set_code}' ({st.session_state.paper}) from this PDF:
+                        - Q1-30: CDP, Q31-90: {clean_subject}, Q91-120: {clean_lang1}, Q121-150: {clean_lang2}.
+                        Return ONLY JSON mapping "1".."150" to string value ("1","2","3","4","A","B","C","D","E","F","Z").
+                        """
+                        k_resp = client.models.generate_content(
+                            model="gemini-3.8-flash",
+                            contents=[types.Part.from_bytes(data=ans_bytes, mime_type="application/pdf"), key_prompt]
+                        )
+                        raw_k = json.loads(re.search(r'\{.*\}', k_resp.text, re.DOTALL).group(0))
+                        official_answers = {int(k): str(v).strip() for k, v in raw_k.items()}
 
-                    subject_instruction = ""
-                    if clean_subject:
-                        subject_instruction = f"- Main Subject for Questions 31 to 90 (60 questions): {clean_subject} (Strictly match Q31 to Q90 ONLY with the '{clean_subject}' answer key for the identified Set)."
+                    omr_answers = {}
+                    if omr_mime == "image/jpeg":
+                        img = Image.open(io.BytesIO(omr_bytes)).convert("RGB")
+                        w, h = img.size
+                        grid_img = img.crop((int(w * 0.20), int(h * 0.34), int(w * 0.96), int(h * 0.91)))
+                        gw, gh = grid_img.size
 
-                    prompt = f"""
-                    You are an expert CTET OMR evaluator for {st.session_state.paper}.
-                    The student has selected:
-                    {subject_instruction}
-                    - Language-1 (Questions 91 to 120): {clean_lang1}
-                    - Language-2 (Questions 121 to 150): {clean_lang2}
+                        col_ranges = [(1, 30), (31, 60), (61, 90), (91, 120), (121, 150)]
+                        for idx, (q_start, q_end) in enumerate(col_ranges):
+                            left = max(0, int(gw * (idx * 0.20 - 0.02)))
+                            right = min(gw, int(gw * ((idx + 1) * 0.20 + 0.02)))
+                            col_crop = grid_img.crop((left, 0, right, gh))
+                            buf = io.BytesIO()
+                            col_crop.save(buf, format="JPEG", quality=95)
 
-                    Follow these exact steps:
-                    1. Examine the uploaded Student OMR Copy carefully. Identify the filled bubble for the Question Booklet Set Code (e.g., A, B, C, D, I, J, K, L).
-                    2. Read all darkened bubbles on the OMR sheet from Question 1 to 150.
-                    3. Look into the uploaded Official CTET Answer Key PDF:
-                       - Locate the exact Set page for Questions 1 to 30 (Child Development & Pedagogy).
-                       - Locate the exact Set page for Questions 31 to 90 ({clean_subject if clean_subject else 'Mathematics and Environmental Studies'}).
-                       - Locate the exact Set page for {clean_lang1} and extract answers for Questions 91 to 120 ONLY.
-                       - Locate the exact Set page for {clean_lang2} and extract answers for Questions 121 to 150 ONLY.
-                    4. Compare the student's marked answers with the official answer key (1 mark for each correct answer, no negative marking).
-                    5. Present the final result clearly in Hindi with:
-                       - Identified Set Code{f', Subject ({clean_subject})' if clean_subject else ''}, Language-1 ({clean_lang1}), and Language-2 ({clean_lang2})
-                       - Subject-wise score table (Subject Name, Total Questions, Attempted, Correct, Incorrect, Marks Obtained)
-                       - Final Total Score out of 150.
-                    """
+                            col_prompt = f"""
+                            This is a zoomed-in single column of a CTET OMR sheet showing ONLY questions {q_start} to {q_end} (30 rows).
+                            Each row has a question number on the left and 4 bubbles: (1), (2), (3), (4).
+                            Read each row carefully from {q_start} down to {q_end} and report which bubble number (1, 2, 3, or 4) is filled/darkened. If none is filled, put 0.
+                            Return ONLY a valid JSON object mapping "{q_start}" through "{q_end}" to integer (0, 1, 2, 3, or 4).
+                            """
+                            c_resp = client.models.generate_content(
+                                model="gemini-3.8-flash",
+                                contents=[types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"), col_prompt]
+                            )
+                            c_json = json.loads(re.search(r'\{.*\}', c_resp.text, re.DOTALL).group(0))
+                            for k, v in c_json.items():
+                                omr_answers[int(k)] = int(v)
+                    else:
+                        omr_prompt = """
+                        Read all 150 questions (5 columns of 30 rows each: 1-30, 31-60, 61-90, 91-120, 121-150) on this CTET OMR sheet.
+                        Return ONLY a valid JSON object mapping "1" to "150" to integer (1, 2, 3, 4, or 0 if blank).
+                        """
+                        o_resp = client.models.generate_content(
+                            model="gemini-3.8-flash",
+                            contents=[types.Part.from_bytes(data=omr_bytes, mime_type=omr_mime), omr_prompt]
+                        )
+                        o_json = json.loads(re.search(r'\{.*\}', o_resp.text, re.DOTALL).group(0))
+                        omr_answers = {int(k): int(v) for k, v in o_json.items()}
 
-                    response = client.models.generate_content(
-                        model="gemini-3.8-flash",
-                        contents=[
-                            types.Part.from_bytes(data=ans_bytes, mime_type="application/pdf"),
-                            types.Part.from_bytes(data=omr_bytes, mime_type=omr_mime),
-                            prompt
+                    if st.session_state.paper == "Paper-1 (Class 1 to 5)":
+                        sections = [
+                            ("बाल विकास एवं शिक्षणशास्त्र (CDP, Q. 1–30)", 1, 30),
+                            ("गणित (Mathematics, Q. 31–60)", 31, 60),
+                            ("पर्यावरण अध्ययन (EVS, Q. 61–90)", 61, 90),
+                            (f"भाषा-I: {clean_lang1} (Q. 91–120)", 91, 120),
+                            (f"भाषा-II: {clean_lang2} (Q. 121–150)", 121, 150),
                         ]
-                    )
-                    st.success("✅ मूल्यांकन पूरा हो गया!")
-                    st.markdown(response.text)
+                    else:
+                        sections = [
+                            ("बाल विकास एवं शिक्षणशास्त्र (CDP, Q. 1–30)", 1, 30),
+                            (f"{clean_subject} (Q. 31–90)", 31, 90),
+                            (f"भाषा-I: {clean_lang1} (Q. 91–120)", 91, 120),
+                            (f"भाषा-II: {clean_lang2} (Q. 121–150)", 121, 150),
+                        ]
+
+                    st.success(f"✅ मूल्यांकन पूरा हो गया! (Set: {set_code} | Lang-1: {clean_lang1} | Lang-2: {clean_lang2})")
+
+                    total_att, total_corr, total_inc = 0, 0, 0
+                    table_md = "| विषय (Subject) | कुल प्रश्न | हल किए (Attempted) | सही (Correct) | गलत (Incorrect) | प्राप्त अंक |\n|---|---|---|---|---|---|\n"
+
+                    for sec_name, start_q, end_q in sections:
+                        q_count = end_q - start_q + 1
+                        att, corr, inc = 0, 0, 0
+                        for q in range(start_q, end_q + 1):
+                            u_ans = omr_answers.get(q, 0)
+                            c_code = str(official_answers.get(q, "")).strip()
+                            valid_set = MULTI_ANS_MAP.get(c_code, set())
+                            if u_ans != 0:
+                                att += 1
+                                if u_ans in valid_set:
+                                    corr += 1
+                                else:
+                                    inc += 1
+                        total_att += att
+                        total_corr += corr
+                        total_inc += inc
+                        table_md += f"| {sec_name} | {q_count} | {att} | {corr} | {inc} | **{corr}** |\n"
+
+                    table_md += f"| **कुल योग (Total)** | **150** | **{total_att}** | **{total_corr}** | **{total_inc}** | **{total_corr} / 150** |"
+                    st.markdown(table_md)
+                    st.subheader(f"🏆 अंतिम स्कोर: {total_corr} / 150")
+
+                    with st.expander("🔍 प्रश्न-वार मिलान देखें (Q1 से Q150 क्रॉस-चेक करें)"):
+                        detail_rows = []
+                        for q in range(1, 151):
+                            u_ans = omr_answers.get(q, 0)
+                            c_code = str(official_answers.get(q, "-")).strip()
+                            valid_set = MULTI_ANS_MAP.get(c_code, set())
+                            status = "⚪ छोड़ा" if u_ans == 0 else ("✅ सही" if u_ans in valid_set else "❌ गलत")
+                            detail_rows.append(f"**Q{q}**: OMR=`{u_ans}` | Key=`{c_code}` ({status})")
+                        st.markdown(" &nbsp;|&nbsp; ".join(detail_rows))
+
                 except Exception as e:
                     st.error(f"त्रुटि आई है: {e}")

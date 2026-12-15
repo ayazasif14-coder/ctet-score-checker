@@ -33,11 +33,26 @@ def call_gemini_smart(client, contents):
     for model_name in active_models:
         for attempt in range(2):
             try:
-                return client.models.generate_content(model=model_name, contents=contents)
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.0
+                    )
+                )
             except Exception as e:
                 last_err = e
-                time.sleep(3)
+                time.sleep(2)
     raise last_err
+
+def parse_answers_safely(raw_text, is_int=True):
+    try:
+        data = json.loads(raw_text)
+        return {int(k): (int(v) if is_int else str(v).strip()) for k, v in data.items()}
+    except Exception:
+        pairs = re.findall(r'"(\d{1,3})"\s*:\s*"?([0-9A-Za-z]+)"?', raw_text)
+        return {int(k): (int(v) if is_int else str(v).strip()) for k, v in pairs}
 
 def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang1_code, lang2_code):
     reader = PdfReader(io.BytesIO(pdf_bytes))
@@ -153,13 +168,12 @@ if st.session_state.paper:
                         key_prompt = f"""
                         Extract exact official answers for Set '{set_code}' ({st.session_state.paper}) from this PDF:
                         - Q1-30: CDP, Q31-90: {clean_subject}, Q91-120: {clean_lang1}, Q121-150: {clean_lang2}.
-                        Return ONLY JSON mapping "1".."150" to string value ("1","2","3","4","A","B","C","D","E","F","Z").
+                        Return a JSON object mapping "1".."150" to string value ("1","2","3","4","A","B","C","D","E","F","Z").
                         """
                         k_resp = call_gemini_smart(
                             client, [types.Part.from_bytes(data=ans_bytes, mime_type="application/pdf"), key_prompt]
                         )
-                        raw_k = json.loads(re.search(r'\{.*\}', k_resp.text, re.DOTALL).group(0))
-                        official_answers = {int(k): str(v).strip() for k, v in raw_k.items()}
+                        official_answers = parse_answers_safely(k_resp.text, is_int=False)
 
                     omr_answers = {}
                     if omr_mime == "image/jpeg":
@@ -170,7 +184,7 @@ if st.session_state.paper:
 
                         col_ranges = [(1, 30), (31, 60), (61, 90), (91, 120), (121, 150)]
                         single_call_contents = [
-                            "You are reading 5 zoomed-in columns of a CTET OMR sheet. Each image is 1 column of 30 rows with 4 bubbles (1), (2), (3), (4). Read every row carefully and return ONLY ONE combined JSON object mapping \"1\" through \"150\" to integer (1, 2, 3, 4, or 0 if blank). No markdown."
+                            "You are reading 5 zoomed-in columns of a CTET OMR sheet. Each image is 1 column of 30 rows with 4 bubbles (1), (2), (3), (4). Read every row carefully and return ONE combined JSON object mapping \"1\" through \"150\" to integer (1, 2, 3, 4, or 0 if blank)."
                         ]
                         for idx, (q_start, q_end) in enumerate(col_ranges):
                             left = max(0, int(gw * (idx * 0.20 - 0.02)))
@@ -182,18 +196,16 @@ if st.session_state.paper:
                             single_call_contents.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
 
                         o_resp = call_gemini_smart(client, single_call_contents)
-                        o_json = json.loads(re.search(r'\{.*\}', o_resp.text, re.DOTALL).group(0))
-                        omr_answers = {int(k): int(v) for k, v in o_json.items()}
+                        omr_answers = parse_answers_safely(o_resp.text, is_int=True)
                     else:
                         omr_prompt = """
                         Read all 150 questions (5 columns of 30 rows each: 1-30, 31-60, 61-90, 91-120, 121-150) on this CTET OMR sheet.
-                        Return ONLY a valid JSON object mapping "1" to "150" to integer (1, 2, 3, 4, or 0 if blank).
+                        Return a JSON object mapping "1" to "150" to integer (1, 2, 3, 4, or 0 if blank).
                         """
                         o_resp = call_gemini_smart(
                             client, [types.Part.from_bytes(data=omr_bytes, mime_type=omr_mime), omr_prompt]
                         )
-                        o_json = json.loads(re.search(r'\{.*\}', o_resp.text, re.DOTALL).group(0))
-                        omr_answers = {int(k): int(v) for k, v in o_json.items()}
+                        omr_answers = parse_answers_safely(o_resp.text, is_int=True)
 
                     if st.session_state.paper == "Paper-1 (Class 1 to 5)":
                         sections = [

@@ -22,16 +22,21 @@ MULTI_ANS_MAP = {
     "Z": {1, 2, 3, 4}, "9": {1, 2, 3, 4}
 }
 
-def call_gemini_with_fallback(client, contents):
-    models_to_try = ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.0-flash"]
+def call_gemini_smart(client, contents):
+    active_models = [
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite"
+    ]
     last_err = None
-    for model_name in models_to_try:
+    for model_name in active_models:
         for attempt in range(2):
             try:
                 return client.models.generate_content(model=model_name, contents=contents)
             except Exception as e:
                 last_err = e
-                time.sleep(2)
+                time.sleep(3)
     raise last_err
 
 def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang1_code, lang2_code):
@@ -150,7 +155,7 @@ if st.session_state.paper:
                         - Q1-30: CDP, Q31-90: {clean_subject}, Q91-120: {clean_lang1}, Q121-150: {clean_lang2}.
                         Return ONLY JSON mapping "1".."150" to string value ("1","2","3","4","A","B","C","D","E","F","Z").
                         """
-                        k_resp = call_gemini_with_fallback(
+                        k_resp = call_gemini_smart(
                             client, [types.Part.from_bytes(data=ans_bytes, mime_type="application/pdf"), key_prompt]
                         )
                         raw_k = json.loads(re.search(r'\{.*\}', k_resp.text, re.DOTALL).group(0))
@@ -164,32 +169,27 @@ if st.session_state.paper:
                         gw, gh = grid_img.size
 
                         col_ranges = [(1, 30), (31, 60), (61, 90), (91, 120), (121, 150)]
+                        single_call_contents = [
+                            "You are reading 5 zoomed-in columns of a CTET OMR sheet. Each image is 1 column of 30 rows with 4 bubbles (1), (2), (3), (4). Read every row carefully and return ONLY ONE combined JSON object mapping \"1\" through \"150\" to integer (1, 2, 3, 4, or 0 if blank). No markdown."
+                        ]
                         for idx, (q_start, q_end) in enumerate(col_ranges):
                             left = max(0, int(gw * (idx * 0.20 - 0.02)))
                             right = min(gw, int(gw * ((idx + 1) * 0.20 + 0.02)))
                             col_crop = grid_img.crop((left, 0, right, gh))
                             buf = io.BytesIO()
                             col_crop.save(buf, format="JPEG", quality=95)
+                            single_call_contents.append(f"Image {idx+1} (Questions {q_start} to {q_end}):")
+                            single_call_contents.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
 
-                            col_prompt = f"""
-                            This is a zoomed-in single column of a CTET OMR sheet showing ONLY questions {q_start} to {q_end} (30 rows).
-                            Each row has a question number on the left and 4 bubbles: (1), (2), (3), (4).
-                            Read each row carefully from {q_start} down to {q_end} and report which bubble number (1, 2, 3, or 4) is filled/darkened. If none is filled, put 0.
-                            Return ONLY a valid JSON object mapping "{q_start}" through "{q_end}" to integer (0, 1, 2, 3, or 4).
-                            """
-                            c_resp = call_gemini_with_fallback(
-                                client, [types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"), col_prompt]
-                            )
-                            c_json = json.loads(re.search(r'\{.*\}', c_resp.text, re.DOTALL).group(0))
-                            for k, v in c_json.items():
-                                omr_answers[int(k)] = int(v)
-                            time.sleep(1)
+                        o_resp = call_gemini_smart(client, single_call_contents)
+                        o_json = json.loads(re.search(r'\{.*\}', o_resp.text, re.DOTALL).group(0))
+                        omr_answers = {int(k): int(v) for k, v in o_json.items()}
                     else:
                         omr_prompt = """
                         Read all 150 questions (5 columns of 30 rows each: 1-30, 31-60, 61-90, 91-120, 121-150) on this CTET OMR sheet.
                         Return ONLY a valid JSON object mapping "1" to "150" to integer (1, 2, 3, 4, or 0 if blank).
                         """
-                        o_resp = call_gemini_with_fallback(
+                        o_resp = call_gemini_smart(
                             client, [types.Part.from_bytes(data=omr_bytes, mime_type=omr_mime), omr_prompt]
                         )
                         o_json = json.loads(re.search(r'\{.*\}', o_resp.text, re.DOTALL).group(0))

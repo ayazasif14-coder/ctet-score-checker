@@ -6,6 +6,7 @@ from pypdf import PdfReader
 import io
 import json
 import re
+import time
 
 st.set_page_config(page_title="CTET Score Checker", page_icon="📝", layout="centered")
 
@@ -20,6 +21,18 @@ MULTI_ANS_MAP = {
     "D": {2, 3}, "E": {2, 4}, "F": {3, 4},
     "Z": {1, 2, 3, 4}, "9": {1, 2, 3, 4}
 }
+
+def call_gemini_with_fallback(client, contents):
+    models_to_try = ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.0-flash"]
+    last_err = None
+    for model_name in models_to_try:
+        for attempt in range(2):
+            try:
+                return client.models.generate_content(model=model_name, contents=contents)
+            except Exception as e:
+                last_err = e
+                time.sleep(2)
+    raise last_err
 
 def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang1_code, lang2_code):
     reader = PdfReader(io.BytesIO(pdf_bytes))
@@ -137,9 +150,8 @@ if st.session_state.paper:
                         - Q1-30: CDP, Q31-90: {clean_subject}, Q91-120: {clean_lang1}, Q121-150: {clean_lang2}.
                         Return ONLY JSON mapping "1".."150" to string value ("1","2","3","4","A","B","C","D","E","F","Z").
                         """
-                        k_resp = client.models.generate_content(
-                            model="gemini-3.8-flash",
-                            contents=[types.Part.from_bytes(data=ans_bytes, mime_type="application/pdf"), key_prompt]
+                        k_resp = call_gemini_with_fallback(
+                            client, [types.Part.from_bytes(data=ans_bytes, mime_type="application/pdf"), key_prompt]
                         )
                         raw_k = json.loads(re.search(r'\{.*\}', k_resp.text, re.DOTALL).group(0))
                         official_answers = {int(k): str(v).strip() for k, v in raw_k.items()}
@@ -165,21 +177,20 @@ if st.session_state.paper:
                             Read each row carefully from {q_start} down to {q_end} and report which bubble number (1, 2, 3, or 4) is filled/darkened. If none is filled, put 0.
                             Return ONLY a valid JSON object mapping "{q_start}" through "{q_end}" to integer (0, 1, 2, 3, or 4).
                             """
-                            c_resp = client.models.generate_content(
-                                model="gemini-3.8-flash",
-                                contents=[types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"), col_prompt]
+                            c_resp = call_gemini_with_fallback(
+                                client, [types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"), col_prompt]
                             )
                             c_json = json.loads(re.search(r'\{.*\}', c_resp.text, re.DOTALL).group(0))
                             for k, v in c_json.items():
                                 omr_answers[int(k)] = int(v)
+                            time.sleep(1)
                     else:
                         omr_prompt = """
                         Read all 150 questions (5 columns of 30 rows each: 1-30, 31-60, 61-90, 91-120, 121-150) on this CTET OMR sheet.
                         Return ONLY a valid JSON object mapping "1" to "150" to integer (1, 2, 3, 4, or 0 if blank).
                         """
-                        o_resp = client.models.generate_content(
-                            model="gemini-3.8-flash",
-                            contents=[types.Part.from_bytes(data=omr_bytes, mime_type=omr_mime), omr_prompt]
+                        o_resp = call_gemini_with_fallback(
+                            client, [types.Part.from_bytes(data=omr_bytes, mime_type=omr_mime), omr_prompt]
                         )
                         o_json = json.loads(re.search(r'\{.*\}', o_resp.text, re.DOTALL).group(0))
                         omr_answers = {int(k): int(v) for k, v in o_json.items()}

@@ -190,12 +190,12 @@ def generate_watermarked_scorecard(paper_name, set_code, lang1, lang2, rows_data
     draw.text((42, y), "IMPORTANT EVALUATION NOTES (OMR AUDIT):", fill="#b91c1c", font=font_note_h)
     y += 30
     for note in notes_list:
-        draw.text((52, y), f"• {note}", fill="#1f2937", font=font_note)
+        draw.text((52, y), f"- {note}", fill="#1f2937", font=font_note)
         y += 32
 
     # Footer
     draw.line([(40, height - 68), (width - 40, height - 68)], fill="#cbd5e1", width=1)
-    draw.text((42, height - 54), f"Official Web Copy — {DISPLAY_IDENTITY}", fill="#374151", font=font_foot)
+    draw.text((42, height - 54), f"Official Web Copy - {DISPLAY_IDENTITY}", fill="#374151", font=font_foot)
 
     # Single Large Bold Diagonal Watermark across Center (Light Grey, Non-Obscuring)
     wm_canvas = Image.new("RGBA", (width, height), (255, 255, 255, 0))
@@ -203,7 +203,6 @@ def generate_watermarked_scorecard(paper_name, set_code, lang1, lang2, rows_data
     font_wm_big = get_font(96, bold=True)
     font_wm_sub = get_font(34, bold=True)
 
-    # Calculate center positions for the big diagonal watermark
     bbox1 = wm_draw.textbbox((0, 0), WATERMARK_MAIN, font=font_wm_big)
     w1, h1 = bbox1[2] - bbox1[0], bbox1[3] - bbox1[1]
     bbox2 = wm_draw.textbbox((0, 0), WATERMARK_SUB, font=font_wm_sub)
@@ -273,7 +272,7 @@ if st.session_state.paper:
         elif not ans_pdf or not omr_file:
             st.warning("कृपया Answer Key PDF और OMR शीट दोनों फाइलें अपलोड करें।")
         else:
-            with st.spinner("पूरी OMR शीट के 150 गोलों और Answer Key का 100% सटीक मिलान हो रहा है..."):
+            with st.spinner("पाँचों कॉलमों को ज़ूम करके सभी 150 गोलों और Answer Key का सटीक मिलान हो रहा है..."):
                 try:
                     ans_bytes = ans_pdf.read()
                     omr_bytes = omr_file.read()
@@ -302,41 +301,45 @@ if st.session_state.paper:
                         )
                         official_answers = parse_key_safely(k_resp.text)
 
-                    # Zero-Crop Full Image Prompt for 100% Column & Bubble Accuracy
-                    full_omr_prompt = """
-                    You are an ultra-precise CBSE CTET OMR optical reader. Examine the FULL uncropped OMR sheet carefully.
-                    The answer grid has 5 distinct vertical columns of 30 questions each:
-                    - Column 1 (leftmost): Questions 001 to 030
-                    - Column 2: Questions 031 to 060
-                    - Column 3: Questions 061 to 090
-                    - Column 4: Questions 091 to 120
-                    - Column 5 (rightmost): Questions 121 to 150
-
-                    Read EVERY SINGLE ROW from 1 to 150 carefully (do NOT skip Column 1 or any top/bottom row). Each row has 4 bubbles: (1), (2), (3), (4).
-                    Apply these exact rules for each question:
-                    - If ONE bubble (1, 2, 3, or 4) is filled/shaded by the candidate (even if lightly shaded, as long as >1/3 of the circle is filled) and no other bubble is marked/scratched, output "1", "2", "3", or "4".
+                    audit_instruction = """
+                    Strictly follow CBSE CTET OMR evaluation rules for every single row (count even lightly shaded bubbles if filled >1/3):
+                    - If ONE bubble (1, 2, 3, or 4) is filled/shaded (>1/3 darkened) and no other bubble is marked/scratched, output "1", "2", "3", or "4".
                     - Output "0" ONLY if all 4 bubbles in that row are completely empty/unmarked.
                     - Output "M" if MORE THAN ONE bubble (2 or 3 bubbles) is darkened in the same row.
-                    - Output "S" if any bubble in that row is SCRATCHED with blade/nail, erased, torn, or covered with whitener.
+                    - Output "S" if any bubble is SCRATCHED with blade/nail, erased, damaged, or whitener is used.
                     - Output "D" ONLY if a bubble has a tiny stray dot or <1/3 partial mark (doubtful).
-
-                    Double-check every column from top (001, 031, 061, 091, 121) to bottom (030, 060, 090, 120, 150) before responding.
-                    Return ONE valid JSON object mapping question number string ("1" to "150") to one of: "0", "1", "2", "3", "4", "M", "S", "D".
+                    Return ONE JSON object mapping question number string ("1" to "150") to one of: "0", "1", "2", "3", "4", "M", "S", "D".
                     """
 
+                    omr_answers = {}
                     if omr_mime == "image/jpeg":
                         img = Image.open(io.BytesIO(omr_bytes)).convert("RGB")
-                        buf = io.BytesIO()
-                        img.save(buf, format="JPEG", quality=98)
-                        o_resp = call_gemini_smart(
-                            client, [types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"), full_omr_prompt]
-                        )
-                    else:
-                        o_resp = call_gemini_smart(
-                            client, [types.Part.from_bytes(data=omr_bytes, mime_type=omr_mime), full_omr_prompt]
-                        )
+                        w, h = img.size
+                        # Balanced grid box matching standard CBSE OMR 5-column layout without over-contrast
+                        grid_img = img.crop((int(w * 0.20), int(h * 0.30), int(w * 0.98), int(h * 0.91)))
+                        gw, gh = grid_img.size
 
-                    omr_answers = parse_omr_safely(o_resp.text)
+                        col_ranges = [(1, 30), (31, 60), (61, 90), (91, 120), (121, 150)]
+                        single_call_contents = [
+                            f"You are reading 5 zoomed-in columns of a CTET OMR sheet. Each image is 1 column of 30 rows with question number on left and 4 bubbles (1), (2), (3), (4). Read every row from top to bottom carefully. {audit_instruction}"
+                        ]
+                        for idx, (q_start, q_end) in enumerate(col_ranges):
+                            left = max(0, int(gw * (idx * 0.20 - 0.03)))
+                            right = min(gw, int(gw * ((idx + 1) * 0.20 + 0.03)))
+                            col_crop = grid_img.crop((left, 0, right, gh))
+                            buf = io.BytesIO()
+                            col_crop.save(buf, format="JPEG", quality=98)
+                            single_call_contents.append(f"Image {idx+1} (ONLY read Questions {q_start} to {q_end}):")
+                            single_call_contents.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
+
+                        o_resp = call_gemini_smart(client, single_call_contents)
+                        omr_answers = parse_omr_safely(o_resp.text)
+                    else:
+                        omr_prompt = f"Read all 150 questions (5 columns of 30 rows each: 1-30, 31-60, 61-90, 91-120, 121-150) on this CTET OMR sheet. {audit_instruction}"
+                        o_resp = call_gemini_smart(
+                            client, [types.Part.from_bytes(data=omr_bytes, mime_type=omr_mime), omr_prompt]
+                        )
+                        omr_answers = parse_omr_safely(o_resp.text)
 
                     if st.session_state.paper == "Paper-1 (Class 1 to 5)":
                         sections = [
@@ -416,7 +419,7 @@ if st.session_state.paper:
                     )
 
                     st.markdown("### 🪪 आधिकारिक Web Copy स्कोरकार्ड (Watermark सहित)")
-                    st.image(card_bytes, caption=f"Web Copy — {DISPLAY_IDENTITY}", use_container_width=True)
+                    st.image(card_bytes, caption=f"Web Copy - {DISPLAY_IDENTITY}", use_container_width=True)
 
                     b64_img = base64.b64encode(card_bytes).decode()
                     btn_col1, btn_col2 = st.columns(2)

@@ -24,7 +24,24 @@ if st.session_state.paper:
     st.divider()
     st.subheader(f"🔹 {st.session_state.paper} स्कोर कैलकुलेटर")
 
-    lang_options = ["Hindi", "English", "Sanskrit", "Urdu"]
+    paper2_subject = None
+    if st.session_state.paper == "Paper-2 (Class 6 to 8)":
+        paper2_subject = st.selectbox(
+            "📚 मुख्य विषय (प्र. 31 से 90 — कुल 60 प्रश्न) चुनें:",
+            [
+                "Mathematics & Science (प्र. 31 से 90)",
+                "Social Studies / Social Science (प्र. 31 से 90)"
+            ]
+        )
+
+    lang_options = [
+        "Hindi (02)", "English (01)", "Sanskrit (16)", "Urdu (20)", "Maithili (25)",
+        "Assamese (03)", "Bengali (04)", "Bodo (21)", "Dogri (22)", "Garo (05)",
+        "Gujarati (06)", "Kannada (07)", "Kashmiri (23)", "Khasi (08)", "Konkani (24)",
+        "Malayalam (09)", "Manipuri (10)", "Marathi (11)", "Mizo (12)", "Nepali (13)",
+        "Odia (14)", "Punjabi (15)", "Santhali (26)", "Sindhi (27)", "Tamil (17)",
+        "Telugu (18)", "Tibetan (19)"
+    ]
     l_col1, l_col2 = st.columns(2)
     with l_col1:
         lang1 = st.selectbox("🗣️ Language-1 (प्र. 91 से 120) चुनें:", lang_options, index=0)
@@ -50,29 +67,38 @@ if st.session_state.paper:
                     omr_bytes = omr_file.read()
                     omr_mime = "application/pdf" if omr_file.name.lower().endswith(".pdf") else "image/jpeg"
 
+                    clean_subject = paper2_subject.split(" (")[0] if paper2_subject else ""
+                    clean_lang1 = lang1.split(" (")[0]
+                    clean_lang2 = lang2.split(" (")[0]
+
+                    subject_instruction = ""
+                    if clean_subject:
+                        subject_instruction = f"- Main Subject for Questions 31 to 90 (60 questions): {clean_subject} (Strictly match Q31 to Q90 ONLY with the '{clean_subject}' answer key for the identified Set)."
+
                     prompt = f"""
                     You are an expert CTET OMR evaluator for {st.session_state.paper}.
                     The student has selected:
-                    - Language-1 (Questions 91 to 120): {lang1}
-                    - Language-2 (Questions 121 to 150): {lang2}
+                    {subject_instruction}
+                    - Language-1 (Questions 91 to 120): {clean_lang1}
+                    - Language-2 (Questions 121 to 150): {clean_lang2}
 
                     Follow these exact steps:
                     1. Examine the uploaded Student OMR Copy carefully. Identify the filled bubble for the Question Booklet Set Code (e.g., A, B, C, D, I, J, K, L).
-                    2. For Paper-2, also identify whether the student attempted Mathematics & Science or Social Studies (Questions 31 to 90).
-                    3. Read all darkened bubbles on the OMR sheet from Question 1 to 150.
-                    4. Look into the uploaded Official CTET Answer Key PDF:
-                       - Locate the exact Set page for the main subjects (Questions 1 to 90).
-                       - Locate the exact Set page for {lang1} and extract answers for Questions 91 to 120 ONLY.
-                       - Locate the exact Set page for {lang2} and extract answers for Questions 121 to 150 ONLY.
-                    5. Compare the student's marked answers with the official answer key (1 mark for each correct answer, no negative marking).
-                    6. Present the final result clearly in Hindi with:
-                       - Identified Set Code, Language-1 ({lang1}), and Language-2 ({lang2})
+                    2. Read all darkened bubbles on the OMR sheet from Question 1 to 150.
+                    3. Look into the uploaded Official CTET Answer Key PDF:
+                       - Locate the exact Set page for Questions 1 to 30 (Child Development & Pedagogy).
+                       - Locate the exact Set page for Questions 31 to 90 ({clean_subject if clean_subject else 'Mathematics and Environmental Studies'}).
+                       - Locate the exact Set page for {clean_lang1} and extract answers for Questions 91 to 120 ONLY.
+                       - Locate the exact Set page for {clean_lang2} and extract answers for Questions 121 to 150 ONLY.
+                    4. Compare the student's marked answers with the official answer key (1 mark for each correct answer, no negative marking).
+                    5. Present the final result clearly in Hindi with:
+                       - Identified Set Code{f', Subject ({clean_subject})' if clean_subject else ''}, Language-1 ({clean_lang1}), and Language-2 ({clean_lang2})
                        - Subject-wise score table (Subject Name, Total Questions, Attempted, Correct, Incorrect, Marks Obtained)
                        - Final Total Score out of 150.
                     """
 
                     response = client.models.generate_content(
-                        model="gemini-2.5-pro",
+                        model="gemini-3.8-flash",
                         contents=[
                             types.Part.from_bytes(data=ans_bytes, mime_type="application/pdf"),
                             types.Part.from_bytes(data=omr_bytes, mime_type=omr_mime),

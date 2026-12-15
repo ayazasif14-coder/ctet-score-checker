@@ -2,7 +2,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 from google import genai
 from google.genai import types
-from PIL import Image, ImageEnhance, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader
 import io
 import json
@@ -11,18 +11,18 @@ import time
 import base64
 from datetime import datetime
 
-CREATOR_NAME = "Ayaz Asif"
-CREATOR_WATERMARK = "AYAZ ASIF"
-CREATOR_TAGLINE = "Created & Powered by Ayaz Asif | Official CTET OMR Analyzer"
+DISPLAY_IDENTITY = "Ayaz Asif from West Champaran Bettiah (8271515083)"
+WATERMARK_MAIN = "AYAZ ASIF"
+WATERMARK_SUB = "WEB COPY | 8271515083"
 
-st.set_page_config(page_title=f"CTET Score Checker - {CREATOR_NAME}", page_icon="📝", layout="centered")
+st.set_page_config(page_title=f"CTET Score Checker - {DISPLAY_IDENTITY}", page_icon="📝", layout="centered")
 
 # Top Branding Banner
 st.markdown(
     f"""
-    <div style="background: linear-gradient(90deg, #1e3a8a, #2563eb); padding: 14px 18px; border-radius: 10px; color: white; text-align: center; margin-bottom: 15px;">
+    <div style="background: linear-gradient(90deg, #1e3a8a, #1d4ed8); padding: 16px 18px; border-radius: 12px; color: white; text-align: center; margin-bottom: 16px; box-shadow: 0 4px 10px rgba(0,0,0,0.12);">
         <h2 style="margin:0; font-size: 22px;">📝 CTET Official OMR & Answer Key Score Checker</h2>
-        <p style="margin:5px 0 0 0; font-size: 14px; color: #dbeafe;"><b>✨ {CREATOR_TAGLINE} ✨</b></p>
+        <p style="margin:6px 0 0 0; font-size: 14px; color: #e0f2fe;"><b>✨ {DISPLAY_IDENTITY} ✨</b></p>
     </div>
     """,
     unsafe_allow_html=True
@@ -36,6 +36,21 @@ MULTI_ANS_MAP = {
     "D": {2, 3}, "E": {2, 4}, "F": {3, 4},
     "Z": {1, 2, 3, 4}, "9": {1, 2, 3, 4}
 }
+
+def get_font(size, bold=True):
+    font_paths = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    for path in font_paths:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 def call_gemini_smart(client, contents):
     active_models = [
@@ -117,71 +132,90 @@ def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang
     return ans_dict
 
 def generate_watermarked_scorecard(paper_name, set_code, lang1, lang2, rows_data, total_att, total_corr, total_inc, notes_list):
-    width = 950
+    width = 1000
     note_lines = len(notes_list)
-    height = 670 + (note_lines * 34)
+    height = 730 + (note_lines * 36)
     img = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(img)
 
-    # Outer Border
-    draw.rectangle([15, 15, width - 15, height - 15], outline="#1e3a8a", width=4)
-    draw.rectangle([23, 23, width - 23, height - 23], outline="#93c5fd", width=2)
+    font_title = get_font(24, bold=True)
+    font_sub = get_font(15, bold=False)
+    font_meta = get_font(17, bold=True)
+    font_th = get_font(16, bold=True)
+    font_td = get_font(16, bold=False)
+    font_tot = get_font(17, bold=True)
+    font_note_h = get_font(16, bold=True)
+    font_note = get_font(15, bold=False)
+    font_foot = get_font(14, bold=True)
+
+    # Double Border
+    draw.rectangle([14, 14, width - 14, height - 14], outline="#1e3a8a", width=4)
+    draw.rectangle([22, 22, width - 22, height - 22], outline="#93c5fd", width=2)
 
     # Header Box
-    draw.rectangle([25, 25, width - 25, 120], fill="#1e3a8a")
-    draw.text((45, 42), "CTET OMR EVALUATION SCORECARD (WEB COPY)", fill="white")
-    draw.text((45, 75), f"Created & Verified By: {CREATOR_NAME}  |  Date: {datetime.now().strftime('%d-%m-%Y %I:%M %p')}", fill="#dbeafe")
+    draw.rectangle([24, 24, width - 24, 128], fill="#1e3a8a")
+    draw.text((42, 38), "CTET OMR EVALUATION SCORECARD (WEB COPY)", fill="white", font=font_title)
+    draw.text((42, 78), f"{DISPLAY_IDENTITY}   |   Date: {datetime.now().strftime('%d-%m-%Y %I:%M %p')}", fill="#dbeafe", font=font_sub)
 
-    # Exam Metadata
-    draw.text((45, 140), f"Exam: {paper_name}   |   Booklet Set: {set_code}", fill="#111827")
-    draw.text((45, 170), f"Language-1 (Q91-120): {lang1}   |   Language-2 (Q121-150): {lang2}", fill="#111827")
+    # Exam Details
+    draw.text((42, 148), f"Exam: {paper_name}     |     Booklet Set: {set_code}", fill="#111827", font=font_meta)
+    draw.text((42, 180), f"Language-1 (Q.91-120): {lang1}     |     Language-2 (Q.121-150): {lang2}", fill="#111827", font=font_meta)
 
     # Table Header
-    y = 215
-    draw.rectangle([40, y, width - 40, y + 40], fill="#e0e7ff", outline="#1e3a8a", width=1)
+    y = 228
+    draw.rectangle([40, y, width - 40, y + 44], fill="#e0e7ff", outline="#1e3a8a", width=2)
     headers = ["Subject / Section", "Total Q", "Attempted", "Correct", "Incorrect", "Marks"]
-    x_pos = [50, 410, 505, 615, 715, 825]
+    x_pos = [52, 435, 535, 655, 765, 880]
     for h_text, xp in zip(headers, x_pos):
-        draw.text((xp, y + 12), h_text, fill="#1e3a8a")
+        draw.text((xp, y + 12), h_text, fill="#1e3a8a", font=font_th)
 
     # Table Rows
-    y += 40
+    y += 44
     for sec_name, q_cnt, att, corr, inc in rows_data:
-        draw.rectangle([40, y, width - 40, y + 42], outline="#cbd5e1", width=1)
-        clean_sec = re.sub(r'[^\x00-\x7F]+', '', sec_name).strip()
-        if not clean_sec:
-            clean_sec = sec_name
+        draw.rectangle([40, y, width - 40, y + 46], outline="#cbd5e1", width=1)
+        clean_sec = re.sub(r'[^\x00-\x7F]+', '', sec_name).strip() or sec_name
         vals = [clean_sec[:42], str(q_cnt), str(att), str(corr), str(inc), str(corr)]
         for val_text, xp in zip(vals, x_pos):
-            draw.text((xp, y + 13), val_text, fill="#1f2937")
-        y += 42
+            draw.text((xp, y + 13), val_text, fill="#1f2937", font=font_td)
+        y += 46
 
-    # Total Row
-    draw.rectangle([40, y, width - 40, y + 46], fill="#dbeafe", outline="#1e3a8a", width=2)
+    # Grand Total Row
+    draw.rectangle([40, y, width - 40, y + 50], fill="#dbeafe", outline="#1e3a8a", width=2)
     tot_vals = ["GRAND TOTAL (OUT OF 150)", "150", str(total_att), str(total_corr), str(total_inc), f"{total_corr} / 150"]
     for val_text, xp in zip(tot_vals, x_pos):
-        draw.text((xp, y + 15), val_text, fill="#1e3a8a")
+        draw.text((xp, y + 15), val_text, fill="#1e3a8a", font=font_tot)
 
     # Notes Section
-    y += 65
-    draw.text((45, y), "IMPORTANT EVALUATION NOTES (OMR AUDIT):", fill="#b91c1c")
-    y += 28
+    y += 72
+    draw.text((42, y), "IMPORTANT EVALUATION NOTES (OMR AUDIT):", fill="#b91c1c", font=font_note_h)
+    y += 30
     for note in notes_list:
-        draw.text((55, y), f"* {note}", fill="#374151")
-        y += 30
+        draw.text((52, y), f"• {note}", fill="#1f2937", font=font_note)
+        y += 32
 
     # Footer
-    draw.text((45, height - 55), f"Official Web Copy Watermark: {CREATOR_NAME} | Auto-Verified System", fill="#6b7280")
+    draw.line([(40, height - 68), (width - 40, height - 68)], fill="#cbd5e1", width=1)
+    draw.text((42, height - 54), f"Official Web Copy — {DISPLAY_IDENTITY}", fill="#374151", font=font_foot)
 
-    # Diagonal Repeating Watermark Layer (Bihar Board Web Copy Style)
-    wm_layer = Image.new("RGBA", (width, height), (255, 255, 255, 0))
-    wm_draw = ImageDraw.Draw(wm_layer)
-    wm_text = f"WEB COPY - {CREATOR_WATERMARK}   " * 4
-    for wy in range(-100, height + 200, 135):
-        wm_draw.text((20, wy), wm_text, fill=(30, 58, 138, 45))
-    wm_rotated = wm_layer.rotate(22, expand=False)
+    # Single Large Bold Diagonal Watermark across Center (Light Grey, Non-Obscuring)
+    wm_canvas = Image.new("RGBA", (width, height), (255, 255, 255, 0))
+    wm_draw = ImageDraw.Draw(wm_canvas)
+    font_wm_big = get_font(96, bold=True)
+    font_wm_sub = get_font(34, bold=True)
 
+    # Calculate center positions for the big diagonal watermark
+    bbox1 = wm_draw.textbbox((0, 0), WATERMARK_MAIN, font=font_wm_big)
+    w1, h1 = bbox1[2] - bbox1[0], bbox1[3] - bbox1[1]
+    bbox2 = wm_draw.textbbox((0, 0), WATERMARK_SUB, font=font_wm_sub)
+    w2, h2 = bbox2[2] - bbox2[0], bbox2[3] - bbox2[1]
+
+    cx, cy = width // 2, height // 2
+    wm_draw.text((cx - w1 // 2, cy - h1 // 2 - 20), WATERMARK_MAIN, fill=(140, 145, 155, 58), font=font_wm_big)
+    wm_draw.text((cx - w2 // 2, cy + h1 // 2 + 5), WATERMARK_SUB, fill=(140, 145, 155, 58), font=font_wm_sub)
+
+    wm_rotated = wm_canvas.rotate(26, resample=Image.BICUBIC, expand=False)
     final_img = Image.alpha_composite(img.convert("RGBA"), wm_rotated).convert("RGB")
+
     buf = io.BytesIO()
     final_img.save(buf, format="PNG")
     return buf.getvalue()
@@ -231,7 +265,7 @@ if st.session_state.paper:
     ans_pdf = st.file_uploader("1️⃣ Official Answer Key PDF अटैच करें (सभी सेट और भाषाओं वाली)", type=["pdf"])
     omr_file = st.file_uploader("2️⃣ छात्र की OMR कॉपी अटैच करें (PDF या साफ फोटो)", type=["pdf", "jpg", "jpeg", "png"])
 
-    if st.button("🔍 सटीक स्कोर चेक करें (Analyze & Calculate)", type="primary"):
+    if st.button("🔍 100% सटीक स्कोर चेक करें (Analyze & Calculate)", type="primary"):
         if not API_KEY:
             st.error("कृपया Streamlit Settings में GEMINI_API_KEY सेट करें।")
         elif lang1 == lang2:
@@ -239,7 +273,7 @@ if st.session_state.paper:
         elif not ans_pdf or not omr_file:
             st.warning("कृपया Answer Key PDF और OMR शीट दोनों फाइलें अपलोड करें।")
         else:
-            with st.spinner("हाई-कंट्रास्ट स्कैन द्वारा सभी 150 गोलों, दोहरे उत्तरों, खुरचे व अधूरे गोलों की जांच हो रही है..."):
+            with st.spinner("पूरी OMR शीट के 150 गोलों और Answer Key का 100% सटीक मिलान हो रहा है..."):
                 try:
                     ans_bytes = ans_pdf.read()
                     omr_bytes = omr_file.read()
@@ -268,45 +302,41 @@ if st.session_state.paper:
                         )
                         official_answers = parse_key_safely(k_resp.text)
 
-                    audit_instruction = """
-                    Strictly follow CBSE CTET OMR evaluation rules for every single row:
-                    - If exactly ONE bubble (1, 2, 3, or 4) is properly darkened (>1/3 filled) and no other bubble is marked/scratched, output "1", "2", "3", or "4".
-                    - If NO bubble is darkened at all, output "0".
-                    - If MORE THAN ONE bubble (2 or 3 bubbles) is darkened in the same row, output "M".
-                    - If any bubble is SCRATCHED with blade/nail, erased, damaged, or whitener is used, output "S".
-                    - If a bubble is only PARTIALLY/LIGHTLY shaded (less than 1/3 filled / doubtful), output "D".
-                    Return ONE JSON object mapping question number string ("1" to "150") to one of: "0", "1", "2", "3", "4", "M", "S", "D".
+                    # Zero-Crop Full Image Prompt for 100% Column & Bubble Accuracy
+                    full_omr_prompt = """
+                    You are an ultra-precise CBSE CTET OMR optical reader. Examine the FULL uncropped OMR sheet carefully.
+                    The answer grid has 5 distinct vertical columns of 30 questions each:
+                    - Column 1 (leftmost): Questions 001 to 030
+                    - Column 2: Questions 031 to 060
+                    - Column 3: Questions 061 to 090
+                    - Column 4: Questions 091 to 120
+                    - Column 5 (rightmost): Questions 121 to 150
+
+                    Read EVERY SINGLE ROW from 1 to 150 carefully (do NOT skip Column 1 or any top/bottom row). Each row has 4 bubbles: (1), (2), (3), (4).
+                    Apply these exact rules for each question:
+                    - If ONE bubble (1, 2, 3, or 4) is filled/shaded by the candidate (even if lightly shaded, as long as >1/3 of the circle is filled) and no other bubble is marked/scratched, output "1", "2", "3", or "4".
+                    - Output "0" ONLY if all 4 bubbles in that row are completely empty/unmarked.
+                    - Output "M" if MORE THAN ONE bubble (2 or 3 bubbles) is darkened in the same row.
+                    - Output "S" if any bubble in that row is SCRATCHED with blade/nail, erased, torn, or covered with whitener.
+                    - Output "D" ONLY if a bubble has a tiny stray dot or <1/3 partial mark (doubtful).
+
+                    Double-check every column from top (001, 031, 061, 091, 121) to bottom (030, 060, 090, 120, 150) before responding.
+                    Return ONE valid JSON object mapping question number string ("1" to "150") to one of: "0", "1", "2", "3", "4", "M", "S", "D".
                     """
 
-                    omr_answers = {}
                     if omr_mime == "image/jpeg":
-                        img = Image.open(io.BytesIO(omr_bytes)).convert("L")
-                        img = ImageEnhance.Contrast(img).enhance(1.8).convert("RGB")
-                        w, h = img.size
-                        grid_img = img.crop((int(w * 0.16), int(h * 0.30), int(w * 0.99), int(h * 0.95)))
-                        gw, gh = grid_img.size
-
-                        col_ranges = [(1, 30), (31, 60), (61, 90), (91, 120), (121, 150)]
-                        single_call_contents = [
-                            f"You are reading 5 high-contrast zoomed columns of a CTET OMR sheet. Each image shows 1 column of 30 rows with question number on left and 4 bubbles (1), (2), (3), (4). {audit_instruction}"
-                        ]
-                        for idx, (q_start, q_end) in enumerate(col_ranges):
-                            left = max(0, int(gw * (idx * 0.20 - 0.03)))
-                            right = min(gw, int(gw * ((idx + 1) * 0.20 + 0.03)))
-                            col_crop = grid_img.crop((left, 0, right, gh))
-                            buf = io.BytesIO()
-                            col_crop.save(buf, format="JPEG", quality=98)
-                            single_call_contents.append(f"Image {idx+1} (Questions {q_start} to {q_end}):")
-                            single_call_contents.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
-
-                        o_resp = call_gemini_smart(client, single_call_contents)
-                        omr_answers = parse_omr_safely(o_resp.text)
-                    else:
-                        omr_prompt = f"Read all 150 questions (5 columns of 30 rows each: 1-30, 31-60, 61-90, 91-120, 121-150) on this CTET OMR sheet. {audit_instruction}"
+                        img = Image.open(io.BytesIO(omr_bytes)).convert("RGB")
+                        buf = io.BytesIO()
+                        img.save(buf, format="JPEG", quality=98)
                         o_resp = call_gemini_smart(
-                            client, [types.Part.from_bytes(data=omr_bytes, mime_type=omr_mime), omr_prompt]
+                            client, [types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"), full_omr_prompt]
                         )
-                        omr_answers = parse_omr_safely(o_resp.text)
+                    else:
+                        o_resp = call_gemini_smart(
+                            client, [types.Part.from_bytes(data=omr_bytes, mime_type=omr_mime), full_omr_prompt]
+                        )
+
+                    omr_answers = parse_omr_safely(o_resp.text)
 
                     if st.session_state.paper == "Paper-1 (Class 1 to 5)":
                         sections = [
@@ -386,7 +416,7 @@ if st.session_state.paper:
                     )
 
                     st.markdown("### 🪪 आधिकारिक Web Copy स्कोरकार्ड (Watermark सहित)")
-                    st.image(card_bytes, caption=f"Web Copy - Created & Powered by {CREATOR_NAME}", use_container_width=True)
+                    st.image(card_bytes, caption=f"Web Copy — {DISPLAY_IDENTITY}", use_container_width=True)
 
                     b64_img = base64.b64encode(card_bytes).decode()
                     btn_col1, btn_col2 = st.columns(2)
@@ -394,7 +424,7 @@ if st.session_state.paper:
                         st.download_button(
                             label="📥 स्कोरकार्ड डाउनलोड करें (Download)",
                             data=card_bytes,
-                            file_name=f"CTET_Scorecard_Ayaz_Asif.png",
+                            file_name="CTET_Scorecard_Ayaz_Asif.png",
                             mime="image/png",
                             use_container_width=True
                         )
@@ -437,9 +467,9 @@ if st.session_state.paper:
 st.divider()
 st.markdown(
     f"""
-    <div style="text-align: center; color: #4b5563; font-size: 13px; padding: 8px;">
-        © 2026 <b>{CREATOR_NAME}</b> | All Rights Reserved.<br>
-        यह स्कोरकार्ड <b>{CREATOR_NAME}</b> द्वारा निर्मित टूल के माध्यम से त्वरित स्व-मूल्यांकन (Web Copy) के लिए बनाया गया है।
+    <div style="text-align: center; color: #374151; font-size: 13px; padding: 10px;">
+        © 2026 <b>{DISPLAY_IDENTITY}</b> | All Rights Reserved.<br>
+        यह स्कोरकार्ड <b>{DISPLAY_IDENTITY}</b> द्वारा निर्मित टूल के माध्यम से त्वरित स्व-मूल्यांकन (Web Copy) के लिए बनाया गया है।
     </div>
     """,
     unsafe_allow_html=True

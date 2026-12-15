@@ -1,4 +1,5 @@
 streamlit
-google-genai
 Pillow
 pypdf
+opencv-python-headless
+numpy

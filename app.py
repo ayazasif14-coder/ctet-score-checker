@@ -48,37 +48,55 @@ def get_font(size, bold=True):
     except TypeError:
         return ImageFont.load_default()
 
-def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang1_code, lang2_code):
+def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang1_code, lang1_name, lang2_code, lang2_name):
     reader = PdfReader(io.BytesIO(pdf_bytes))
-    paper_tag = "PAPER-I-" if "Paper-1" in paper_type else "PAPER-II-"
     ans_dict = {}
+    is_p1 = "Paper-1" in paper_type
 
     for page in reader.pages:
         text = page.extract_text() or ""
-        header_lines = "\n".join(text.splitlines()[:4])
-        if f"Set :- {set_code}" not in header_lines and f"Set:- {set_code}" not in header_lines:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        header = " ".join(lines[:6]).upper()
+
+        # Check Paper-1 vs Paper-2
+        if is_p1 and ("PAPER-II" in header or "PAPER II" in header or "PAPER - II" in header):
             continue
-        if paper_tag not in header_lines:
+        if (not is_p1) and ("PAPER-I " in header or "PAPER I " in header or "PAPER-I-" in header):
+            if "PAPER-II" not in header and "PAPER II" not in header:
+                continue
+
+        # Flexible Set Code check (matches 'Set :- P', 'Set: P', 'Set P', 'SET-P', etc.)
+        set_pattern = rf'\bSET\s*[:\-]*\s*{re.escape(set_code.upper())}\b'
+        has_set_label = bool(re.search(r'\bSET\b', header))
+        if has_set_label and not re.search(set_pattern, header):
             continue
 
         pairs = re.findall(r'\|\s*(\d{1,3})\s+([1-4A-FZ9])\s*(?=\|)', text)
         if not pairs:
             pairs = re.findall(r'\b(\d{1,3})\s+([1-4A-FZ9])\b', text)
+        if not pairs:
+            continue
 
-        is_main = "MAIN" in header_lines
-        is_p2_sub = False
-        if "Paper-2" in paper_type:
-            if "Mathematics" in subject_name and ("MATH" in header_lines.upper() or "SCIENCE" in header_lines.upper()):
-                is_p2_sub = True
-            elif "Social" in subject_name and ("SOCIAL" in header_lines.upper()):
-                is_p2_sub = True
+        q_nums = [int(p[0]) for p in pairs]
+        min_q, max_q = min(q_nums), max(q_nums)
 
-        is_lang1 = f"-{lang1_code}-" in header_lines
-        is_lang2 = f"-{lang2_code}-" in header_lines
+        # Identify section type from header
+        is_lang1 = (f"-{lang1_code}-" in header) or (f"-{lang1_code} " in header) or (lang1_name.upper() in header)
+        is_lang2 = (f"-{lang2_code}-" in header) or (f"-{lang2_code} " in header) or (lang2_name.upper() in header)
+
+        is_main = False
+        if not is_lang1 and not is_lang2 and min_q <= 30:
+            if is_p1:
+                is_main = True
+            else:
+                if "Mathematics" in subject_name and ("MATH" in header or "SCIENCE" in header or "MAIN" in header):
+                    is_main = True
+                elif "Social" in subject_name and ("SOCIAL" in header or "MAIN" in header):
+                    is_main = True
 
         for q_str, val in pairs:
             q = int(q_str)
-            if (is_main or is_p2_sub) and 1 <= q <= 90:
+            if is_main and 1 <= q <= 90:
                 ans_dict[q] = val
             if is_lang1 and 91 <= q <= 120:
                 ans_dict[q] = val
@@ -87,10 +105,7 @@ def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang
 
     return ans_dict
 
-def scan_omr_opencv(file_bytes, is_pdf=False):
-    if is_pdf:
-        return {q: "0" for q in range(1, 151)}
-
+def scan_omr_opencv(file_bytes):
     file_arr = np.frombuffer(file_bytes, np.uint8)
     img = cv2.imdecode(file_arr, cv2.IMREAD_COLOR)
     if img is None:
@@ -99,16 +114,13 @@ def scan_omr_opencv(file_bytes, is_pdf=False):
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
 
-    # Adaptive threshold to isolate dark filled bubbles and timing marks
     thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 12)
 
-    # Locate the main answer grid region (lower 65%, right 78% of standard CBSE OMR)
     y1, y2 = int(h * 0.30), int(h * 0.92)
     x1, x2 = int(w * 0.21), int(w * 0.96)
     roi_thresh = thresh[y1:y2, x1:x2]
     roi_gray = gray[y1:y2, x1:x2]
 
-    # Detect all circular bubble contours in the answer grid
     contours, _ = cv2.findContours(roi_thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     rh, rw = roi_thresh.shape
     min_r = max(4, int(rw * 0.005))
@@ -121,7 +133,6 @@ def scan_omr_opencv(file_bytes, is_pdf=False):
         if min_r * 1.4 <= bw <= max_r * 2.2 and min_r * 1.4 <= bh <= max_r * 2.2 and 0.65 <= ar <= 1.45:
             bubbles.append((x + bw // 2, y + bh // 2, bw, bh))
 
-    # Calibrate grid bounds from detected bubbles if sufficient bubbles found
     if len(bubbles) >= 80:
         xs = [b[0] for b in bubbles]
         ys = [b[1] for b in bubbles]
@@ -138,7 +149,6 @@ def scan_omr_opencv(file_bytes, is_pdf=False):
     omr_results = {}
     for col_idx in range(5):
         col_left = gx1 + col_idx * col_w
-        # Inside each column: left ~28% is question number, right ~72% holds the 4 bubbles (1, 2, 3, 4)
         bubble_area_start = col_left + col_w * 0.27
         bubble_area_w = col_w * 0.70
         opt_w = bubble_area_w / 4.0
@@ -164,12 +174,10 @@ def scan_omr_opencv(file_bytes, is_pdf=False):
 
                 dark_ratio = np.count_nonzero(patch_th) / float(patch_th.size)
                 std_val = np.std(patch_gr)
-                # High variance with medium darkness often indicates blade scratching/erasing
                 is_scratched = (0.18 <= dark_ratio <= 0.42 and std_val > 58)
                 fill_ratios.append(dark_ratio)
                 scratch_flags.append(is_scratched)
 
-            # Evaluate the 4 options for this question
             dark_opts = [i + 1 for i, r in enumerate(fill_ratios) if r >= 0.44]
             partial_opts = [i + 1 for i, r in enumerate(fill_ratios) if 0.24 <= r < 0.44]
 
@@ -326,16 +334,18 @@ if st.session_state.paper:
             omr_bytes = omr_file.read()
 
             clean_subject = paper2_subject.split(" (")[0] if paper2_subject else "Mathematics & EVS"
+            clean_lang1 = lang1.split(" (")[0]
             lang1_code = lang1.split("(")[1].replace(")", "")
+            clean_lang2 = lang2.split(" (")[0]
             lang2_code = lang2.split("(")[1].replace(")", "")
 
             official_answers = extract_answers_from_pdf(
-                ans_bytes, set_code, st.session_state.paper, clean_subject, lang1_code, lang2_code
+                ans_bytes, set_code, st.session_state.paper, clean_subject, lang1_code, clean_lang1, lang2_code, clean_lang2
             )
-            if len(official_answers) < 100:
-                st.error(f"⚠️ Answer Key PDF में Set '{set_code}' या चुनी गई भाषा का डेटा नहीं मिला। कृपया सही Set Code जांचें।")
+            if len(official_answers) < 90:
+                st.error(f"⚠️ इस Answer Key PDF में Set '{set_code}' या चुनी गई भाषा ({clean_lang1}/{clean_lang2}) का डेटा नहीं मिला। कृपया सही Set Code जांचें।")
             else:
-                omr_answers = scan_omr_opencv(omr_bytes, is_pdf=False)
+                omr_answers = scan_omr_opencv(omr_bytes)
                 st.session_state.scanned_omr = omr_answers
                 st.session_state.official_ans = official_answers
 

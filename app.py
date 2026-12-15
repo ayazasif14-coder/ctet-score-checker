@@ -58,14 +58,12 @@ def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         header = " ".join(lines[:6]).upper()
 
-        # Check Paper-1 vs Paper-2
         if is_p1 and ("PAPER-II" in header or "PAPER II" in header or "PAPER - II" in header):
             continue
         if (not is_p1) and ("PAPER-I " in header or "PAPER I " in header or "PAPER-I-" in header):
             if "PAPER-II" not in header and "PAPER II" not in header:
                 continue
 
-        # Flexible Set Code check (matches 'Set :- P', 'Set: P', 'Set P', 'SET-P', etc.)
         set_pattern = rf'\bSET\s*[:\-]*\s*{re.escape(set_code.upper())}\b'
         has_set_label = bool(re.search(r'\bSET\b', header))
         if has_set_label and not re.search(set_pattern, header):
@@ -78,9 +76,8 @@ def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang
             continue
 
         q_nums = [int(p[0]) for p in pairs]
-        min_q, max_q = min(q_nums), max(q_nums)
+        min_q = min(q_nums)
 
-        # Identify section type from header
         is_lang1 = (f"-{lang1_code}-" in header) or (f"-{lang1_code} " in header) or (lang1_name.upper() in header)
         is_lang2 = (f"-{lang2_code}-" in header) or (f"-{lang2_code} " in header) or (lang2_name.upper() in header)
 
@@ -105,94 +102,147 @@ def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang
 
     return ans_dict
 
-def scan_omr_opencv(file_bytes):
+def scan_cbse_official_omr(file_bytes):
     file_arr = np.frombuffer(file_bytes, np.uint8)
     img = cv2.imdecode(file_arr, cv2.IMREAD_COLOR)
     if img is None:
-        return {q: "0" for q in range(1, 151)}
+        return {q: "0" for q in range(1, 151)}, None
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
 
-    thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 12)
+    # Step 1: Detect the exact 001-150 Answer Grid Box (strictly below Roll No. section y > 0.25*h, x > 0.18*w)
+    _, bin_edges = cv2.threshold(gray, 165, 255, cv2.THRESH_BINARY_INV)
+    contours, _ = cv2.findContours(bin_edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    y1, y2 = int(h * 0.30), int(h * 0.92)
-    x1, x2 = int(w * 0.21), int(w * 0.96)
-    roi_thresh = thresh[y1:y2, x1:x2]
-    roi_gray = gray[y1:y2, x1:x2]
-
-    contours, _ = cv2.findContours(roi_thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    rh, rw = roi_thresh.shape
-    min_r = max(4, int(rw * 0.005))
-    max_r = max(18, int(rw * 0.022))
-
-    bubbles = []
+    answer_box = None
+    best_area = 0
     for c in contours:
         x, y, bw, bh = cv2.boundingRect(c)
-        ar = bw / float(bh) if bh > 0 else 0
-        if min_r * 1.4 <= bw <= max_r * 2.2 and min_r * 1.4 <= bh <= max_r * 2.2 and 0.65 <= ar <= 1.45:
-            bubbles.append((x + bw // 2, y + bh // 2, bw, bh))
+        area = bw * bh
+        # In CBSE OMR, the 001-150 box starts around x=23%..26%, y=29%..33%, width=64%..72%, height=52%..60%
+        if (0.58 * w <= bw <= 0.76 * w) and (0.48 * h <= bh <= 0.64 * h) and (0.18 * w <= x <= 0.30 * w) and (0.26 * h <= y <= 0.36 * h):
+            if area > best_area:
+                best_area = area
+                answer_box = (x, y, bw, bh)
 
-    if len(bubbles) >= 80:
-        xs = [b[0] for b in bubbles]
-        ys = [b[1] for b in bubbles]
-        gx1, gx2 = max(0, int(np.percentile(xs, 1)) - 15), min(rw, int(np.percentile(xs, 99)) + 15)
-        gy1, gy2 = max(0, int(np.percentile(ys, 1)) - 12), min(rh, int(np.percentile(ys, 99)) + 12)
+    if answer_box is not None:
+        bx, by, bw, bh = answer_box
     else:
-        gx1, gx2, gy1, gy2 = int(rw * 0.04), int(rw * 0.98), int(rh * 0.04), int(rh * 0.96)
+        # Exact calibrated ratios measured directly from CBSE OMR layout
+        bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.678), int(h * 0.546)
 
-    grid_w = max(100, gx2 - gx1)
-    grid_h = max(100, gy2 - gy1)
-    col_w = grid_w / 5.0
-    row_h = grid_h / 30.0
+    roi_gray = gray[by:by + bh, bx:bx + bw]
+    rh, rw = roi_gray.shape
 
-    omr_results = {}
+    # Normalize illumination and extract solid ink inside bubbles
+    bg = cv2.GaussianBlur(roi_gray, (41, 41), 0)
+    norm = cv2.divide(roi_gray, bg, scale=255)
+    _, ink = cv2.threshold(norm, 188, 255, cv2.THRESH_BINARY_INV)
+
+    # Remove horizontal and vertical table borders
+    h_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, rw // 18), 1)))
+    v_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, rh // 18))))
+    clean_ink = cv2.subtract(ink, cv2.bitwise_or(h_lines, v_lines))
+
+    # Detect exact circle centers inside the locked answer grid for sub-pixel snapping
+    edges = cv2.Canny(norm, 50, 150)
+    cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    min_d = max(10, int(rw * 0.015))
+    max_d = max(24, int(rw * 0.032))
+    detected_circles = []
+    for c in cnts:
+        x, y, cw, ch = cv2.boundingRect(c)
+        if min_d <= cw <= max_d and min_d <= ch <= max_d and 0.78 <= (cw / float(ch)) <= 1.28:
+            detected_circles.append((x + cw / 2.0, y + ch / 2.0))
+
+    # Inside the 001-150 box: top header ("Q.No. | Response") takes ~3.6% of box height
+    header_h = rh * 0.036
+    body_h = rh - header_h
+    col_w = rw / 5.0
+    row_h = body_h / 30.0
+
+    preview_img = img.copy()
+    cv2.rectangle(preview_img, (bx, by), (bx + bw, by + bh), (255, 0, 0), 3)
+
+    raw_scores = {}
+    bubble_coords = {}
+    snap_radius_sq = (max(6, int(rw * 0.011))) ** 2
+    sample_rad = max(4, int(min(col_w * 0.08, row_h * 0.30)))
+
     for col_idx in range(5):
-        col_left = gx1 + col_idx * col_w
-        bubble_area_start = col_left + col_w * 0.27
-        bubble_area_w = col_w * 0.70
-        opt_w = bubble_area_w / 4.0
+        col_left = col_idx * col_w
+        # Inside each column: left 31% is Q.No (001-030), right 69% holds bubbles (1), (2), (3), (4)
+        first_b_x = col_left + col_w * 0.382
+        b_step_x = (col_w * 0.545) / 3.0
 
         for row_idx in range(30):
             q_num = col_idx * 30 + row_idx + 1
-            cy = int(gy1 + (row_idx + 0.5) * row_h)
-            r_sample = max(4, int(min(opt_w, row_h) * 0.32))
+            est_y = header_h + (row_idx + 0.5) * row_h
 
-            fill_ratios = []
-            scratch_flags = []
+            row_vals = []
+            row_pts = []
             for opt_idx in range(4):
-                cx = int(bubble_area_start + (opt_idx + 0.5) * opt_w)
-                by1, by2 = max(0, cy - r_sample), min(rh, cy + r_sample)
-                bx1, bx2 = max(0, cx - r_sample), min(rw, cx + r_sample)
+                est_x = first_b_x + opt_idx * b_step_x
+                cx, cy = est_x, est_y
 
-                patch_th = roi_thresh[by1:by2, bx1:bx2]
-                patch_gr = roi_gray[by1:by2, bx1:bx2]
-                if patch_th.size == 0:
-                    fill_ratios.append(0.0)
-                    scratch_flags.append(False)
-                    continue
+                if detected_circles:
+                    nearest = min(detected_circles, key=lambda p: (p[0] - est_x) ** 2 + (p[1] - est_y) ** 2)
+                    if (nearest[0] - est_x) ** 2 + (nearest[1] - est_y) ** 2 <= snap_radius_sq:
+                        cx, cy = nearest
 
-                dark_ratio = np.count_nonzero(patch_th) / float(patch_th.size)
-                std_val = np.std(patch_gr)
-                is_scratched = (0.18 <= dark_ratio <= 0.42 and std_val > 58)
-                fill_ratios.append(dark_ratio)
-                scratch_flags.append(is_scratched)
+                icx, icy = int(round(cx)), int(round(cy))
+                patch = clean_ink[max(0, icy - sample_rad):min(rh, icy + sample_rad + 1), max(0, icx - sample_rad):min(rw, icx + sample_rad + 1)]
+                ratio = (np.count_nonzero(patch) / float(patch.size)) if patch.size > 0 else 0.0
+                row_vals.append(ratio)
+                row_pts.append((bx + icx, by + icy))
 
-            dark_opts = [i + 1 for i, r in enumerate(fill_ratios) if r >= 0.44]
-            partial_opts = [i + 1 for i, r in enumerate(fill_ratios) if 0.24 <= r < 0.44]
+            raw_scores[q_num] = row_vals
+            bubble_coords[q_num] = row_pts
 
-            if len(dark_opts) >= 2:
-                omr_results[q_num] = "M"
-            elif any(scratch_flags) and len(dark_opts) <= 1:
-                omr_results[q_num] = "S"
-            elif len(dark_opts) == 1:
-                omr_results[q_num] = str(dark_opts[0])
-            elif len(partial_opts) >= 1:
-                omr_results[q_num] = "D"
-            else:
-                omr_results[q_num] = "0"
+    # Dynamically compute filled threshold from the sheet's own ink contrast
+    all_max = [max(v) for v in raw_scores.values()]
+    all_min = [min(v) for v in raw_scores.values()]
+    empty_base = float(np.median(all_min))
+    filled_med = float(np.percentile(all_max, 60))
 
-    return omr_results
+    filled_thresh = max(empty_base + 0.20, (empty_base + filled_med) * 0.52)
+    partial_thresh = empty_base + (filled_thresh - empty_base) * 0.50
+
+    omr_results = {}
+    draw_r = max(6, int(rw * 0.011))
+    for q_num in range(1, 151):
+        vals = raw_scores[q_num]
+        pts = bubble_coords[q_num]
+        s_vals = sorted(vals, reverse=True)
+        top1, top2 = s_vals[0], s_vals[1]
+
+        dark_opts = [i + 1 for i, v in enumerate(vals) if v >= filled_thresh]
+        partial_opts = [i + 1 for i, v in enumerate(vals) if partial_thresh <= v < filled_thresh]
+
+        if len(dark_opts) >= 2 and top2 >= (filled_thresh + 0.04):
+            omr_results[q_num] = "M"
+            for opt in dark_opts:
+                cv2.circle(preview_img, pts[opt - 1], draw_r, (0, 165, 255), 2)
+        elif len(dark_opts) == 1 and len(partial_opts) >= 1 and (top2 >= empty_base + 0.14):
+            omr_results[q_num] = "S"
+            cv2.circle(preview_img, pts[int(np.argmax(vals))], draw_r, (0, 0, 255), 2)
+        elif len(dark_opts) >= 1:
+            best_opt = int(np.argmax(vals)) + 1
+            omr_results[q_num] = str(best_opt)
+            cv2.circle(preview_img, pts[best_opt - 1], draw_r, (0, 200, 0), 2)
+        elif len(partial_opts) >= 1:
+            omr_results[q_num] = "D"
+            cv2.circle(preview_img, pts[partial_opts[0] - 1], draw_r, (255, 0, 255), 2)
+        else:
+            omr_results[q_num] = "0"
+
+    # Crop preview strictly around the 001-150 answer grid
+    py1, py2 = max(0, by - 25), min(h, by + bh + 25)
+    px1, px2 = max(0, bx - 25), min(w, bx + bw + 25)
+    grid_preview = preview_img[py1:py2, px1:px2]
+    _, p_buf = cv2.imencode(".jpg", grid_preview, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    return omr_results, p_buf.tobytes()
 
 def generate_watermarked_scorecard(paper_name, set_code, lang1, lang2, rows_data, total_att, total_corr, total_inc, notes_list):
     width = 1000
@@ -279,6 +329,8 @@ if "scanned_omr" not in st.session_state:
     st.session_state.scanned_omr = None
 if "official_ans" not in st.session_state:
     st.session_state.official_ans = None
+if "preview_bytes" not in st.session_state:
+    st.session_state.preview_bytes = None
 
 col1, col2 = st.columns(2)
 with col1:
@@ -322,9 +374,9 @@ if st.session_state.paper:
         lang2 = st.selectbox("🗣️ Language-2 (प्र. 121 से 150) चुनें:", lang_options, index=1)
 
     ans_pdf = st.file_uploader("1️⃣ Official Answer Key PDF अटैच करें (सभी सेट और भाषाओं वाली)", type=["pdf"])
-    omr_file = st.file_uploader("2️⃣ छात्र की OMR कॉपी अटैच करें (सीधी साफ फोटो JPG/PNG)", type=["jpg", "jpeg", "png"])
+    omr_file = st.file_uploader("2️⃣ आयोग से डाउनलोड की गई OMR कॉपी अटैच करें (JPG/PNG)", type=["jpg", "jpeg", "png"])
 
-    if st.button("⚡ 2 सेकंड में स्कैन करें (Instant Scan & Calculate)", type="primary"):
+    if st.button("⚡ 1 सेकंड में स्कैन करें (Instant Scan & Calculate)", type="primary"):
         if lang1 == lang2:
             st.warning("⚠️ Language-1 और Language-2 एक ही भाषा नहीं हो सकतीं। कृपया दो अलग-अलग भाषाएं चुनें।")
         elif not ans_pdf or not omr_file:
@@ -345,17 +397,21 @@ if st.session_state.paper:
             if len(official_answers) < 90:
                 st.error(f"⚠️ इस Answer Key PDF में Set '{set_code}' या चुनी गई भाषा ({clean_lang1}/{clean_lang2}) का डेटा नहीं मिला। कृपया सही Set Code जांचें।")
             else:
-                omr_answers = scan_omr_opencv(omr_bytes)
+                omr_answers, prev_img = scan_cbse_official_omr(omr_bytes)
                 st.session_state.scanned_omr = omr_answers
                 st.session_state.official_ans = official_answers
+                st.session_state.preview_bytes = prev_img
 
-    # Display Editable Verification Box & Final Scorecard
     if st.session_state.scanned_omr and st.session_state.official_ans:
         clean_subject = paper2_subject.split(" (")[0] if paper2_subject else "Mathematics & EVS"
         clean_lang1 = lang1.split(" (")[0]
         clean_lang2 = lang2.split(" (")[0]
 
-        with st.expander("✏️ 1-क्लिक सुधार बॉक्स (यदि किसी प्रश्न का गोला गलत पढ़ा गया हो तो यहाँ तुरंत बदलें)", expanded=False):
+        if st.session_state.preview_bytes:
+            with st.expander("🟢 OMR स्कैन विज़ुअल जांच (केवल 001 से 150 बॉक्स का लाइव स्कैन देखें)", expanded=False):
+                st.image(st.session_state.preview_bytes, caption="नीला बॉक्स = 001-150 क्षेत्र | हरा = सामान्य गोला | नारंगी = 2+ गोले | लाल = खुरचा हुआ", use_container_width=True)
+
+        with st.expander("✏️ 1-क्लिक सुधार बॉक्स (यदि किसी प्रश्न का गोला बदलना हो तो यहाँ क्लिक करें)", expanded=False):
             st.caption("संकेत: 1, 2, 3, 4 = विकल्प | 0 = खाली | M = 2+ गोले | S = खुरचा हुआ | D = अधूरा गोला")
             valid_choices = ["0", "1", "2", "3", "4", "M", "S", "D"]
             updated_omr = dict(st.session_state.scanned_omr)

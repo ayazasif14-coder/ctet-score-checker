@@ -53,7 +53,6 @@ def get_font(size, bold=True):
 def build_official_answer_key(pdf_bytes, set_code, paper_type, subject_name, lang1_code, lang1_name, lang2_code, lang2_name):
     reader = PdfReader(io.BytesIO(pdf_bytes))
     official_key = {}
-    fallback_main = {}
     is_p1 = "Paper-1" in paper_type
     target_set = set_code.strip().upper()
 
@@ -94,15 +93,12 @@ def build_official_answer_key(pdf_bytes, set_code, paper_type, subject_name, lan
             if is_p1:
                 is_main_page = True
             else:
-                if "Mathematics" in subject_name and any(k in header for k in ["MATH", "SCIENCE", "MAIN"]):
+                if "Mathematics" in subject_name and ("MATH" in header):
                     is_main_page = True
-                elif "Social" in subject_name and any(k in header for k in ["SOCIAL", "SST", "MAIN"]):
+                elif "Social" in subject_name and ("SOCIAL" in header or "SST" in header):
                     is_main_page = True
-                else:
-                    for q_str, val in pairs:
-                        q = int(q_str)
-                        if 1 <= q <= 90:
-                            fallback_main[q] = val
+                elif "MAIN" in header and "MATH" not in header and "SOCIAL" not in header:
+                    is_main_page = True
 
         for q_str, val in pairs:
             q = int(q_str)
@@ -111,11 +107,6 @@ def build_official_answer_key(pdf_bytes, set_code, paper_type, subject_name, lan
             if is_lang1_page and 91 <= q <= 120:
                 official_key[q] = val
             if is_lang2_page and 121 <= q <= 150:
-                official_key[q] = val
-
-    if not is_p1:
-        for q, val in fallback_main.items():
-            if q not in official_key:
                 official_key[q] = val
 
     return official_key
@@ -179,7 +170,7 @@ def extract_omr_question_by_question(file_bytes, filename):
     for c in contours:
         x, y, bw, bh = cv2.boundingRect(c)
         area = bw * bh
-        if (0.58 * w <= bw <= 0.78 * w) and (0.46 * h <= bh <= 0.66 * h) and (0.16 * w <= x <= 0.32 * w) and (0.24 * h <= y <= 0.38 * h):
+        if (0.58 * w <= bw <= 0.78 * w) and (0.44 * h <= bh <= 0.66 * h) and (0.16 * w <= x <= 0.32 * w) and (0.24 * h <= y <= 0.40 * h):
             if area > best_area:
                 best_area = area
                 answer_box = (x, y, bw, bh)
@@ -266,7 +257,7 @@ def extract_omr_question_by_question(file_bytes, filename):
 
         if gain1 < 7.5:
             recorded_responses[q_num] = "0"
-        elif gain2 >= 36.0 and (gain2 >= gain1 * 0.72):
+        elif gain2 >= 26.0 and (gain2 >= gain1 * 0.58):
             recorded_responses[q_num] = "M"
         else:
             chosen_opt = int(np.argmax(opt_darkness)) + 1
@@ -493,6 +484,10 @@ if st.session_state.paper:
 
                 if u_val == "M":
                     continue
+                elif c_code in {"Z", "9"}:
+                    if u_val != "0":
+                        att += 1
+                    corr += 1
                 elif u_val != "0":
                     att += 1
                     if u_val in {"1", "2", "3", "4"} and int(u_val) in valid_set:
@@ -554,10 +549,12 @@ if st.session_state.paper:
                 u_val = omr_answers.get(q, "0")
                 c_code = str(official_answers.get(q, "-")).strip()
                 valid_set = MULTI_ANS_MAP.get(c_code, set())
-                if u_val == "0":
-                    status = "⚪ छोड़ा"
-                elif u_val == "M":
+                if u_val == "M":
                     status = "⚠️ 2+ गोले (अलग किया गया)"
+                elif c_code in {"Z", "9"}:
+                    status = "✅ सही (Z=ALL बोनस)"
+                elif u_val == "0":
+                    status = "⚪ छोड़ा"
                 elif int(u_val) in valid_set:
                     status = "✅ सही"
                 else:

@@ -130,12 +130,40 @@ def load_omr_as_bgr(file_bytes, filename):
     file_arr = np.frombuffer(file_bytes, np.uint8)
     return cv2.imdecode(file_arr, cv2.IMREAD_COLOR)
 
-def extract_omr_exact_85_engine(file_bytes, filename):
-    """
-    Exact proven OMR scanner engine that achieved 150/150 attempted and 85/150 accuracy,
-    with scratch alert disabled (scratched + filled counts the filled option) and
-    only genuine double/triple filled bubbles flagged as 'M'.
-    """
+def detect_five_column_bounds(v_lines_mask, rw):
+    col_proj = np.sum(v_lines_mask > 0, axis=0)
+    rh = v_lines_mask.shape[0]
+    strong_x = np.where(col_proj > rh * 0.45)[0]
+
+    line_xs = []
+    if len(strong_x) > 0:
+        cluster = [strong_x[0]]
+        for x in strong_x[1:]:
+            if x - cluster[-1] <= 5:
+                cluster.append(x)
+            else:
+                line_xs.append(int(np.mean(cluster)))
+                cluster = [x]
+        line_xs.append(int(np.mean(cluster)))
+
+    bounds = []
+    for col_idx in range(5):
+        exp_left = (col_idx / 5.0) * rw
+        exp_right = ((col_idx + 1) / 5.0) * rw
+
+        left_x = exp_left
+        right_x = exp_right
+        if line_xs:
+            near_l = min(line_xs, key=lambda lx: abs(lx - exp_left))
+            if abs(near_l - exp_left) <= rw * 0.035:
+                left_x = float(near_l)
+            near_r = min(line_xs, key=lambda lx: abs(lx - exp_right))
+            if abs(near_r - exp_right) <= rw * 0.035:
+                right_x = float(near_r)
+        bounds.append((left_x, right_x))
+    return bounds
+
+def extract_omr_question_by_question(file_bytes, filename):
     img = load_omr_as_bgr(file_bytes, filename)
     if img is None:
         return {q: "0" for q in range(1, 151)}
@@ -151,27 +179,26 @@ def extract_omr_exact_85_engine(file_bytes, filename):
     for c in contours:
         x, y, bw, bh = cv2.boundingRect(c)
         area = bw * bh
-        if (0.58 * w <= bw <= 0.76 * w) and (0.48 * h <= bh <= 0.64 * h) and (0.18 * w <= x <= 0.30 * w) and (0.26 * h <= y <= 0.36 * h):
+        if (0.58 * w <= bw <= 0.78 * w) and (0.46 * h <= bh <= 0.66 * h) and (0.16 * w <= x <= 0.32 * w) and (0.24 * h <= y <= 0.38 * h):
             if area > best_area:
                 best_area = area
                 answer_box = (x, y, bw, bh)
 
     if answer_box is not None:
         bx, by, bw, bh = answer_box
-        bw = min(w - bx, bw + 6)
     else:
-        bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.684), int(h * 0.546)
+        bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.678), int(h * 0.546)
 
     roi_gray = gray[by:by + bh, bx:bx + bw]
     rh, rw = roi_gray.shape
 
     bg = cv2.GaussianBlur(roi_gray, (41, 41), 0)
     norm = cv2.divide(roi_gray, bg, scale=255)
-    _, ink = cv2.threshold(norm, 192, 255, cv2.THRESH_BINARY_INV)
+    inv_gray = 255 - norm
 
-    h_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, rw // 18), 1)))
-    v_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, rh // 18))))
-    clean_ink = cv2.subtract(ink, cv2.bitwise_or(h_lines, v_lines))
+    _, ink_bin = cv2.threshold(norm, 185, 255, cv2.THRESH_BINARY_INV)
+    v_lines = cv2.morphologyEx(ink_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(30, rh // 12))))
+    col_bounds = detect_five_column_bounds(v_lines, rw)
 
     edges = cv2.Canny(norm, 45, 140)
     cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -195,66 +222,57 @@ def extract_omr_exact_85_engine(file_bytes, filename):
         last_row_y = rh * 0.975
         row_step = (last_row_y - first_row_y) / 29.0
 
-    col_w = rw / 5.0
-    snap_radius_sq = (max(8, int(rw * 0.014))) ** 2
-    sample_rad = max(5, int(min(col_w * 0.085, row_step * 0.34)))
+    snap_radius_sq = (max(9, int(rw * 0.015))) ** 2
+    sample_rad = max(5, int(min((rw / 5.0) * 0.09, row_step * 0.35)))
 
-    raw_scores = {}
-    for col_idx in range(5):
-        col_left = col_idx * col_w
-        first_b_x = col_left + col_w * 0.380
-        b_step_x = (col_w * 0.542) / 3.0
+    recorded_responses = {}
 
-        for row_idx in range(30):
-            q_num = col_idx * 30 + row_idx + 1
-            est_y = first_row_y + row_idx * row_step
-
-            row_vals = []
-            for opt_idx in range(4):
-                est_x = first_b_x + opt_idx * b_step_x
-                cx, cy = est_x, est_y
-
-                if detected_circles:
-                    nearest = min(detected_circles, key=lambda p: (p[0] - est_x) ** 2 + (p[1] - est_y) ** 2)
-                    if (nearest[0] - est_x) ** 2 + (nearest[1] - est_y) ** 2 <= snap_radius_sq:
-                        cx, cy = nearest
-
-                icx, icy = int(round(cx)), int(round(cy))
-                y_a, y_b = max(0, icy - sample_rad), min(rh, icy + sample_rad + 1)
-                x_a, x_b = max(0, icx - sample_rad), min(rw, icx + sample_rad + 1)
-                patch = clean_ink[y_a:y_b, x_a:x_b]
-
-                ratio = (np.count_nonzero(patch) / float(patch.size)) if patch.size > 0 else 0.0
-                row_vals.append(ratio)
-
-            raw_scores[q_num] = row_vals
-
-    all_max = [max(v) for v in raw_scores.values()]
-    all_min = [min(v) for v in raw_scores.values()]
-    empty_base = float(np.median(all_min))
-    filled_med = float(np.percentile(all_max, 55))
-
-    filled_thresh = max(empty_base + 0.095, (empty_base + filled_med) * 0.33)
-    # High threshold for 2nd bubble so scratches/erasures are NOT marked as 'M'
-    double_bubble_thresh = max(empty_base + 0.24, (empty_base + filled_med) * 0.62)
-
-    omr_results = {}
     for q_num in range(1, 151):
-        vals = raw_scores[q_num]
-        s_vals = sorted(vals, reverse=True)
-        top1, top2 = s_vals[0], s_vals[1]
+        col_idx = (q_num - 1) // 30
+        row_idx = (q_num - 1) % 30
 
-        dark_opts = [i + 1 for i, v in enumerate(vals) if v >= filled_thresh]
+        c_left, c_right = col_bounds[col_idx]
+        c_width = c_right - c_left
 
-        if len(dark_opts) >= 2 and top2 >= double_bubble_thresh and (top1 - top2) <= 0.14:
-            omr_results[q_num] = "M"
-        elif len(dark_opts) >= 1:
-            best_opt = int(np.argmax(vals)) + 1
-            omr_results[q_num] = str(best_opt)
+        first_b_x = c_left + c_width * 0.385
+        b_step_x = (c_width * 0.540) / 3.0
+        est_y = first_row_y + row_idx * row_step
+
+        opt_darkness = []
+        for opt_idx in range(4):
+            est_x = first_b_x + opt_idx * b_step_x
+            cx, cy = est_x, est_y
+
+            if detected_circles:
+                nearest = min(detected_circles, key=lambda p: (p[0] - est_x) ** 2 + (p[1] - est_y) ** 2)
+                if (nearest[0] - est_x) ** 2 + (nearest[1] - est_y) ** 2 <= snap_radius_sq:
+                    cx, cy = nearest
+
+            icx, icy = int(round(cx)), int(round(cy))
+            y_a, y_b = max(0, icy - sample_rad), min(rh, icy + sample_rad + 1)
+            x_a, x_b = max(0, icx - sample_rad), min(rw, icx + sample_rad + 1)
+            patch = inv_gray[y_a:y_b, x_a:x_b]
+
+            score = float(np.mean(patch)) if patch.size > 0 else 0.0
+            opt_darkness.append(score)
+
+        sorted_scores = sorted(opt_darkness, reverse=True)
+        highest = sorted_scores[0]
+        second = sorted_scores[1]
+        empty_baseline = float(np.median(sorted_scores[2:]))
+
+        gain1 = highest - empty_baseline
+        gain2 = second - empty_baseline
+
+        if gain1 < 7.5:
+            recorded_responses[q_num] = "0"
+        elif gain2 >= 36.0 and (gain2 >= gain1 * 0.72):
+            recorded_responses[q_num] = "M"
         else:
-            omr_results[q_num] = "0"
+            chosen_opt = int(np.argmax(opt_darkness)) + 1
+            recorded_responses[q_num] = str(chosen_opt)
 
-    return omr_results
+    return recorded_responses
 
 def generate_watermarked_scorecard(paper_name, set_code, lang1, lang2, rows_data, total_att, total_corr, total_inc, notes_list):
     wrapped_notes = []
@@ -410,7 +428,7 @@ if st.session_state.paper:
             if len(official_answers) < 90:
                 st.error(f"⚠️ इस Answer Key PDF में Set '{set_code}' या चुनी गई भाषा ({clean_lang1}/{clean_lang2}) का डेटा नहीं मिला। कृपया सही Set Code या सही PDF जांचें।")
             else:
-                omr_answers = extract_omr_exact_85_engine(omr_bytes, omr_file.name)
+                omr_answers = extract_omr_question_by_question(omr_bytes, omr_file.name)
                 st.session_state.scanned_omr = omr_answers
                 st.session_state.official_ans = official_answers
 

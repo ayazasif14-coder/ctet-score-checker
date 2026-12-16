@@ -131,11 +131,46 @@ def load_omr_as_bgr(file_bytes, filename):
     file_arr = np.frombuffer(file_bytes, np.uint8)
     return cv2.imdecode(file_arr, cv2.IMREAD_COLOR)
 
+def detect_five_column_bounds(v_lines_mask, rw):
+    """
+    Finds the exact left and right X-boundaries of each of the 5 columns using
+    the actual vertical divider lines drawn inside the CBSE OMR grid.
+    """
+    col_proj = np.sum(v_lines_mask > 0, axis=0)
+    rh = v_lines_mask.shape[0]
+    strong_x = np.where(col_proj > rh * 0.45)[0]
+
+    # Cluster nearby x-indices into distinct vertical line positions
+    line_xs = []
+    if len(strong_x) > 0:
+        cluster = [strong_x[0]]
+        for x in strong_x[1:]:
+            if x - cluster[-1] <= 5:
+                cluster.append(x)
+            else:
+                line_xs.append(int(np.mean(cluster)))
+                cluster = [x]
+        line_xs.append(int(np.mean(cluster)))
+
+    # Expected 6 outer/divider walls at 0%, 20%, 40%, 60%, 80%, 100% of rw
+    bounds = []
+    for col_idx in range(5):
+        exp_left = (col_idx / 5.0) * rw
+        exp_right = ((col_idx + 1) / 5.0) * rw
+
+        left_x = exp_left
+        right_x = exp_right
+        if line_xs:
+            near_l = min(line_xs, key=lambda lx: abs(lx - exp_left))
+            if abs(near_l - exp_left) <= rw * 0.035:
+                left_x = float(near_l)
+            near_r = min(line_xs, key=lambda lx: abs(lx - exp_right))
+            if abs(near_r - exp_right) <= rw * 0.035:
+                right_x = float(near_r)
+        bounds.append((left_x, right_x))
+    return bounds
+
 def extract_omr_question_by_question(file_bytes, filename):
-    """
-    Reads Q1 to Q150 strictly question-by-question by comparing the 4 options (1, 2, 3, 4)
-    inside each individual question against the empty options of that same question.
-    """
     img = load_omr_as_bgr(file_bytes, filename)
     if img is None:
         return {q: "0" for q in range(1, 151)}
@@ -143,7 +178,6 @@ def extract_omr_question_by_question(file_bytes, filename):
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
 
-    # Locate the 001-150 Answer Grid Box
     _, bin_edges = cv2.threshold(gray, 165, 255, cv2.THRESH_BINARY_INV)
     contours, _ = cv2.findContours(bin_edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
@@ -159,20 +193,20 @@ def extract_omr_question_by_question(file_bytes, filename):
 
     if answer_box is not None:
         bx, by, bw, bh = answer_box
-        bw = min(w - bx, bw + 6)
     else:
-        bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.684), int(h * 0.546)
+        bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.678), int(h * 0.546)
 
     roi_gray = gray[by:by + bh, bx:bx + bw]
     rh, rw = roi_gray.shape
 
-    # Normalize local brightness across all 5 columns equally
     bg = cv2.GaussianBlur(roi_gray, (41, 41), 0)
     norm = cv2.divide(roi_gray, bg, scale=255)
-    # Invert grayscale so ink darkness is measured continuously (0 to 255) without harsh cutoff
     inv_gray = 255 - norm
 
-    # Detect actual circle centers inside the locked answer grid
+    _, ink_bin = cv2.threshold(norm, 185, 255, cv2.THRESH_BINARY_INV)
+    v_lines = cv2.morphologyEx(ink_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(30, rh // 12))))
+    col_bounds = detect_five_column_bounds(v_lines, rw)
+
     edges = cv2.Canny(norm, 45, 140)
     cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     min_d = max(10, int(rw * 0.015))
@@ -195,9 +229,8 @@ def extract_omr_question_by_question(file_bytes, filename):
         last_row_y = rh * 0.975
         row_step = (last_row_y - first_row_y) / 29.0
 
-    col_w = rw / 5.0
-    snap_radius_sq = (max(8, int(rw * 0.014))) ** 2
-    sample_rad = max(5, int(min(col_w * 0.088, row_step * 0.35)))
+    snap_radius_sq = (max(9, int(rw * 0.015))) ** 2
+    sample_rad = max(5, int(min((rw / 5.0) * 0.09, row_step * 0.35)))
 
     recorded_responses = {}
 
@@ -205,12 +238,14 @@ def extract_omr_question_by_question(file_bytes, filename):
         col_idx = (q_num - 1) // 30
         row_idx = (q_num - 1) % 30
 
-        col_left = col_idx * col_w
-        first_b_x = col_left + col_w * 0.380
-        b_step_x = (col_w * 0.542) / 3.0
+        c_left, c_right = col_bounds[col_idx]
+        c_width = c_right - c_left
+
+        # Inside each column's true walls: Q.No takes left ~31%, 4 bubbles span 38.5% to 92.5%
+        first_b_x = c_left + c_width * 0.385
+        b_step_x = (c_width * 0.540) / 3.0
         est_y = first_row_y + row_idx * row_step
 
-        # Read darkness of all 4 options (1, 2, 3, 4) for this exact question
         opt_darkness = []
         for opt_idx in range(4):
             est_x = first_b_x + opt_idx * b_step_x
@@ -226,11 +261,9 @@ def extract_omr_question_by_question(file_bytes, filename):
             x_a, x_b = max(0, icx - sample_rad), min(rw, icx + sample_rad + 1)
             patch = inv_gray[y_a:y_b, x_a:x_b]
 
-            # Mean ink intensity inside bubble center
             score = float(np.mean(patch)) if patch.size > 0 else 0.0
             opt_darkness.append(score)
 
-        # Compare ONLY the 4 options of THIS question against each other
         sorted_scores = sorted(opt_darkness, reverse=True)
         highest = sorted_scores[0]
         second = sorted_scores[1]
@@ -239,13 +272,10 @@ def extract_omr_question_by_question(file_bytes, filename):
         gain1 = highest - empty_baseline
         gain2 = second - empty_baseline
 
-        # 1. If even the darkest option is barely darker than empty options -> Blank ('0')
-        if gain1 < 18.0:
+        if gain1 < 7.5:
             recorded_responses[q_num] = "0"
-        # 2. If 2 or 3 options in this same question are solidly darkened -> Multiple ('M')
         elif gain2 >= 36.0 and (gain2 >= gain1 * 0.72):
             recorded_responses[q_num] = "M"
-        # 3. Single darkened option (even if lightly shaded or another option has a light scratch)
         else:
             chosen_opt = int(np.argmax(opt_darkness)) + 1
             recorded_responses[q_num] = str(chosen_opt)

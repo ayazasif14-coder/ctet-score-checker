@@ -127,10 +127,8 @@ def scan_cbse_official_omr(file_bytes):
 
     if answer_box is not None:
         bx, by, bw, bh = answer_box
-        # Add 6px safety margin on right so bubble (4) of column 5 (Q121-150) is never clipped
-        bw = min(w - bx, bw + 6)
     else:
-        bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.684), int(h * 0.546)
+        bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.678), int(h * 0.546)
 
     roi_gray = gray[by:by + bh, bx:bx + bw]
     rh, rw = roi_gray.shape
@@ -170,22 +168,20 @@ def scan_cbse_official_omr(file_bytes):
     cv2.rectangle(preview_img, (bx, by), (bx + bw, by + bh), (255, 0, 0), 3)
 
     raw_scores = {}
-    raw_stds = {}
     bubble_coords = {}
     snap_radius_sq = (max(8, int(rw * 0.014))) ** 2
     sample_rad = max(5, int(min(col_w * 0.085, row_step * 0.34)))
 
     for col_idx in range(5):
         col_left = col_idx * col_w
-        first_b_x = col_left + col_w * 0.380
-        b_step_x = (col_w * 0.542) / 3.0
+        first_b_x = col_left + col_w * 0.382
+        b_step_x = (col_w * 0.545) / 3.0
 
         for row_idx in range(30):
             q_num = col_idx * 30 + row_idx + 1
             est_y = first_row_y + row_idx * row_step
 
             row_vals = []
-            row_std_list = []
             row_pts = []
             for opt_idx in range(4):
                 est_x = first_b_x + opt_idx * b_step_x
@@ -200,16 +196,12 @@ def scan_cbse_official_omr(file_bytes):
                 y_a, y_b = max(0, icy - sample_rad), min(rh, icy + sample_rad + 1)
                 x_a, x_b = max(0, icx - sample_rad), min(rw, icx + sample_rad + 1)
                 patch = clean_ink[y_a:y_b, x_a:x_b]
-                raw_patch = roi_gray[y_a:y_b, x_a:x_b]
 
                 ratio = (np.count_nonzero(patch) / float(patch.size)) if patch.size > 0 else 0.0
-                std_v = float(np.std(raw_patch)) if raw_patch.size > 0 else 0.0
                 row_vals.append(ratio)
-                row_std_list.append(std_v)
                 row_pts.append((bx + icx, by + icy))
 
             raw_scores[q_num] = row_vals
-            raw_stds[q_num] = row_std_list
             bubble_coords[q_num] = row_pts
 
     all_max = [max(v) for v in raw_scores.values()]
@@ -217,14 +209,13 @@ def scan_cbse_official_omr(file_bytes):
     empty_base = float(np.median(all_min))
     filled_med = float(np.percentile(all_max, 55))
 
-    filled_thresh = max(empty_base + 0.08, (empty_base + filled_med) * 0.32)
+    filled_thresh = max(empty_base + 0.11, (empty_base + filled_med) * 0.38)
     partial_thresh = empty_base + (filled_thresh - empty_base) * 0.65
 
     omr_results = {}
     draw_r = max(6, int(rw * 0.011))
     for q_num in range(1, 151):
         vals = raw_scores[q_num]
-        stds = raw_stds[q_num]
         pts = bubble_coords[q_num]
         s_vals = sorted(vals, reverse=True)
         top1, top2 = s_vals[0], s_vals[1]
@@ -232,11 +223,11 @@ def scan_cbse_official_omr(file_bytes):
         dark_opts = [i + 1 for i, v in enumerate(vals) if v >= filled_thresh]
         partial_opts = [i + 1 for i, v in enumerate(vals) if partial_thresh <= v < filled_thresh]
 
-        # Detect scratched/erased bubble: either one dark + one half-erased mark, OR 2 marks where one has rough scratched texture
+        # Strictly detect scratched/erased bubble only when a second bubble has clear residue well above empty circle rings
         is_scratched = False
-        if len(dark_opts) == 1 and (top2 >= empty_base + 0.075):
+        if len(dark_opts) == 1 and (top2 >= empty_base + 0.16):
             is_scratched = True
-        elif len(dark_opts) == 2 and (top1 - top2) > 0.14:
+        elif len(dark_opts) == 2 and (top1 - top2) > 0.16:
             is_scratched = True
 
         if len(dark_opts) >= 2 and not is_scratched:

@@ -200,20 +200,14 @@ def extract_omr_question_by_question(file_bytes, filename):
         x, y, cw, ch = cv2.boundingRect(c)
         if min_d <= cw <= max_d and min_d <= ch <= max_d and 0.78 <= (cw / float(ch)) <= 1.28:
             cy_pt = y + ch / 2.0
-            if cy_pt > rh * 0.035:
+            if cy_pt > rh * 0.045:
                 detected_circles.append((x + cw / 2.0, cy_pt))
 
-    if len(detected_circles) >= 60:
-        ys = sorted([p[1] for p in detected_circles])
-        first_row_y = float(np.percentile(ys, 1.5))
-        last_row_y = float(np.percentile(ys, 98.5))
-        row_step = (last_row_y - first_row_y) / 29.0
-    else:
-        first_row_y = rh * 0.052
-        last_row_y = rh * 0.975
-        row_step = (last_row_y - first_row_y) / 29.0
+    first_row_y = rh * 0.068
+    last_row_y = rh * 0.974
+    row_step = (last_row_y - first_row_y) / 29.0
 
-    snap_radius_sq = (max(9, int(rw * 0.015))) ** 2
+    snap_radius_sq = (max(6, int(row_step * 0.38))) ** 2
     sample_rad = max(5, int(min((rw / 5.0) * 0.09, row_step * 0.35)))
 
     recorded_responses = {}
@@ -250,14 +244,14 @@ def extract_omr_question_by_question(file_bytes, filename):
         sorted_scores = sorted(opt_darkness, reverse=True)
         highest = sorted_scores[0]
         second = sorted_scores[1]
-        empty_baseline = float(np.median(sorted_scores[2:]))
+        lowest = sorted_scores[3]
 
-        gain1 = highest - empty_baseline
-        gain2 = second - empty_baseline
+        gain1 = highest - lowest
+        gain2 = second - lowest
 
         if gain1 < 7.5:
             recorded_responses[q_num] = "0"
-        elif gain2 >= 26.0 and (gain2 >= gain1 * 0.58):
+        elif gain2 >= 20.0 and (gain2 >= gain1 * 0.50):
             recorded_responses[q_num] = "M"
         else:
             chosen_opt = int(np.argmax(opt_darkness)) + 1
@@ -467,6 +461,7 @@ if st.session_state.paper:
             ]
 
         multiple_qs = [str(q) for q in range(1, 151) if omr_answers.get(q, "0") == "M"]
+        unattempted_qs = [str(q) for q in range(1, 151) if omr_answers.get(q, "0") == "0"]
 
         st.success(f"✅ मूल्यांकन तैयार है! (Set: {set_code} | Lang-1: {clean_lang1} | Lang-2: {clean_lang2})")
 
@@ -508,11 +503,17 @@ if st.session_state.paper:
         st.markdown("### 📌 विशेष OMR ऑडिट नोट (Special Notes):")
         english_notes = []
         if multiple_qs:
-            st.warning(f"⚠️ **एक ही प्रश्न में 2 या 3 गोले रंगे गए:** प्रश्न संख्या **{', '.join(multiple_qs)}** पर एक से अधिक गोले रंगे गए हैं, इसलिए इन्हें अलग कर दिया गया है (काउंट नहीं किया गया)।")
-            english_notes.append(f"- Double/Triple bubbles filled on Q.No: {', '.join(multiple_qs)} (Excluded from count)")
+            st.warning(f"⚠️ **एक ही प्रश्न में 2 या 3 गोले रंगे गए ({len(multiple_qs)} प्रश्न):** प्रश्न संख्या **{', '.join(multiple_qs)}** पर एक से अधिक गोले रंगे गए हैं, इसलिए इन्हें अलग कर दिया गया है (काउंट नहीं किया गया)।")
+            english_notes.append(f"- Double/Triple bubbles filled ({len(multiple_qs)} Qs) on Q.No: {', '.join(multiple_qs)} (Excluded from count)")
         else:
             st.info("✅ आपकी OMR शीट में किसी भी प्रश्न पर एक से अधिक (Double/Triple) गोले नहीं पाए गए।")
             english_notes.append("- Clean OMR: No double or triple bubbles detected.")
+
+        if unattempted_qs:
+            st.info(f"⚪ **बिना रंगे गए प्रश्न / Unattempted ({len(unattempted_qs)} प्रश्न):** प्रश्न संख्या **{', '.join(unattempted_qs)}** को OMR शीट पर रंगा नहीं गया है।")
+            english_notes.append(f"- Unattempted / Not shaded ({len(unattempted_qs)} Qs) on Q.No: {', '.join(unattempted_qs)}")
+        else:
+            english_notes.append("- Unattempted Questions: 0 (All 150 questions attempted)")
 
         card_bytes = generate_watermarked_scorecard(
             st.session_state.paper, set_code, clean_lang1, clean_lang2,
@@ -554,7 +555,7 @@ if st.session_state.paper:
                 elif c_code in {"Z", "9"}:
                     status = "✅ सही (Z=ALL बोनस)"
                 elif u_val == "0":
-                    status = "⚪ छोड़ा"
+                    status = "⚪ छोड़ा (Unattempted)"
                 elif int(u_val) in valid_set:
                     status = "✅ सही"
                 else:

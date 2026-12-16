@@ -124,7 +124,6 @@ def build_official_answer_key(pdf_bytes, set_code, paper_type, subject_name, lan
 def load_omr_as_bgr(file_bytes, filename):
     if filename.lower().endswith(".pdf"):
         doc = fitz.open(stream=file_bytes, filetype="pdf")
-        # Pick the page containing the answer grid (usually page 2 if 2-page PDF, or page 1)
         page_idx = 1 if len(doc) > 1 else 0
         pix = doc[page_idx].get_pixmap(dpi=200)
         img_arr = np.frombuffer(pix.tobytes("png"), np.uint8)
@@ -164,7 +163,7 @@ def read_omr_row_by_row(file_bytes, filename):
 
     bg = cv2.GaussianBlur(roi_gray, (41, 41), 0)
     norm = cv2.divide(roi_gray, bg, scale=255)
-    _, ink = cv2.threshold(norm, 192, 255, cv2.THRESH_BINARY_INV)
+    _, ink = cv2.threshold(norm, 194, 255, cv2.THRESH_BINARY_INV)
 
     h_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, rw // 18), 1)))
     v_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, rh // 18))))
@@ -227,11 +226,12 @@ def read_omr_row_by_row(file_bytes, filename):
             s_vals = sorted(row_vals, reverse=True)
             top1, top2, min_empty = s_vals[0], s_vals[1], s_vals[3]
 
-            if (top1 - min_empty) < 0.14:
+            # Lowered blank threshold to 0.055 so even lightly shaded bubbles (like Q136/Q143) are counted
+            if (top1 - min_empty) < 0.055:
                 recorded_responses[q_num] = "0"
-            elif (top2 - min_empty) >= 0.24 and (top2 >= top1 * 0.72):
+            elif (top2 - min_empty) >= 0.25 and (top2 >= top1 * 0.72):
                 recorded_responses[q_num] = "M"
-            elif (top2 - min_empty) >= 0.14:
+            elif (top2 - min_empty) >= 0.16:
                 recorded_responses[q_num] = "S"
             else:
                 chosen_opt = int(np.argmax(row_vals)) + 1
@@ -370,7 +370,7 @@ if st.session_state.paper:
         lang2 = st.selectbox("🗣️ Language-2 (प्र. 121 से 150) चुनें:", lang_options, index=1)
 
     ans_pdf = st.file_uploader("1️⃣ Official Answer Key PDF अटैच करें (सभी सेट और भाषाओं वाली)", type=["pdf"])
-    omr_file = st.file_uploader("2️⃣ आयोग से डाउनलोड की गई OMR कॉपी अटैच करें (JPG / PNG / PDF)", type=["jpg", "jpeg", "png", "pdf"])
+    omr_file = st.file_uploader("2️⃣ आयोग से डाउनलोड की गई OMR कॉपी अटैच करें (JPG / PNG / JPEG / PDF)", type=["jpg", "jpeg", "png", "pdf"])
 
     if st.button("⚡ तुरंत स्कोर चेक करें (Instant Match & Calculate)", type="primary"):
         if lang1 == lang2:

@@ -139,7 +139,6 @@ def extract_omr_choices(file_bytes, filename):
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
 
-    # Locate the 001-150 Answer Grid Box
     _, bin_edges = cv2.threshold(gray, 165, 255, cv2.THRESH_BINARY_INV)
     contours, _ = cv2.findContours(bin_edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
@@ -225,16 +224,14 @@ def extract_omr_choices(file_bytes, filename):
 
             raw_scores[q_num] = row_vals
 
-    # Dynamic sheet-wide calibration for solid filled bubbles vs empty/scratched bubbles
     all_max = [max(v) for v in raw_scores.values()]
     all_min = [min(v) for v in raw_scores.values()]
     empty_base = float(np.median(all_min))
     filled_med = float(np.percentile(all_max, 55))
 
-    # Threshold for a solidly filled bubble (ignores light scratches and counts full bubbles)
-    solid_filled_thresh = max(empty_base + 0.14, (empty_base + filled_med) * 0.48)
-    # Threshold to detect if a row has any marked answer at all (even lightly shaded)
-    any_mark_thresh = max(empty_base + 0.06, (empty_base + filled_med) * 0.26)
+    # Sensitive calibration so lightly shaded bubbles in Q91-150 are also accurately captured
+    solid_filled_thresh = max(empty_base + 0.095, (empty_base + filled_med) * 0.33)
+    any_mark_thresh = max(empty_base + 0.045, (empty_base + filled_med) * 0.20)
 
     recorded_responses = {}
     for q_num in range(1, 151):
@@ -244,15 +241,12 @@ def extract_omr_choices(file_bytes, filename):
 
         solid_opts = [i + 1 for i, v in enumerate(vals) if v >= solid_filled_thresh]
 
-        # If 2 or 3 bubbles are solidly darkened in the same question -> Multiple ('M')
-        if len(solid_opts) >= 2 and (top2 >= top1 * 0.75):
+        if len(solid_opts) >= 2 and (top2 >= top1 * 0.78):
             recorded_responses[q_num] = "M"
-        # If 1 bubble is solidly darkened (even if another has a scratch/erasure) -> count the darkened bubble!
         elif len(solid_opts) >= 1:
             chosen_opt = int(np.argmax(vals)) + 1
             recorded_responses[q_num] = str(chosen_opt)
-        # If no bubble hit solid threshold, check if there's a lightly shaded single bubble
-        elif top1 >= any_mark_thresh and (top1 - top2) >= 0.04:
+        elif top1 >= any_mark_thresh and (top1 - top2) >= 0.03:
             chosen_opt = int(np.argmax(vals)) + 1
             recorded_responses[q_num] = str(chosen_opt)
         else:
@@ -260,13 +254,16 @@ def extract_omr_choices(file_bytes, filename):
 
     return recorded_responses
 
-def generate_watermarked_scorecard(paper_name, set_code, lang1, lang2, rows_data, total_att, total_corr, total_inc, notes_list):
+def generate_watermarked_scorecard(cand_name, cand_roll, paper_name, set_code, lang1, lang2, rows_data, total_att, total_corr, total_inc, notes_list):
     wrapped_notes = []
     for note in notes_list:
         wrapped_notes.extend(textwrap.wrap(note, width=88))
 
+    has_cand_info = bool(cand_name.strip() or cand_roll.strip())
+    extra_top = 38 if has_cand_info else 0
+
     width = 1000
-    height = 730 + (len(wrapped_notes) * 32)
+    height = 730 + extra_top + (len(wrapped_notes) * 32)
     img = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(img)
 
@@ -287,10 +284,18 @@ def generate_watermarked_scorecard(paper_name, set_code, lang1, lang2, rows_data
     draw.text((42, 38), "CTET OMR EVALUATION SCORECARD (WEB COPY)", fill="white", font=font_title)
     draw.text((42, 78), f"{DISPLAY_IDENTITY}   |   Date: {datetime.now().strftime('%d-%m-%Y %I:%M %p')}", fill="#dbeafe", font=font_sub)
 
-    draw.text((42, 148), f"Exam: {paper_name}     |     Booklet Set: {set_code}", fill="#111827", font=font_meta)
-    draw.text((42, 180), f"Language-1 (Q.91-120): {lang1}     |     Language-2 (Q.121-150): {lang2}", fill="#111827", font=font_meta)
+    cur_y = 148
+    if has_cand_info:
+        disp_name = cand_name.strip().upper() if cand_name.strip() else "N/A"
+        disp_roll = cand_roll.strip().upper() if cand_roll.strip() else "N/A"
+        draw.text((42, cur_y), f"Candidate Name: {disp_name}     |     Roll No.: {disp_roll}", fill="#1e3a8a", font=font_meta)
+        cur_y += 36
 
-    y = 228
+    draw.text((42, cur_y), f"Exam: {paper_name}     |     Booklet Set: {set_code}", fill="#111827", font=font_meta)
+    cur_y += 32
+    draw.text((42, cur_y), f"Language-1 (Q.91-120): {lang1}     |     Language-2 (Q.121-150): {lang2}", fill="#111827", font=font_meta)
+
+    y = cur_y + 48
     draw.rectangle([40, y, width - 40, y + 44], fill="#e0e7ff", outline="#1e3a8a", width=2)
     headers = ["Subject / Section", "Total Q", "Attempted", "Correct", "Incorrect", "Marks"]
     x_pos = [52, 435, 535, 655, 765, 880]
@@ -362,6 +367,12 @@ with col2:
 if st.session_state.paper:
     st.divider()
     st.subheader(f"🔹 {st.session_state.paper} स्कोर कैलकुलेटर")
+
+    c_col1, c_col2 = st.columns(2)
+    with c_col1:
+        cand_name = st.text_input("👤 अभ्यर्थी का नाम (Candidate Name - OMR के अनुसार):", placeholder="उदा. AYAZ ASIF")
+    with c_col2:
+        cand_roll = st.text_input("🔢 रोल नंबर (Roll Number - वैकल्पिक):", placeholder="उदा. 21045678")
 
     set_options = [chr(i) for i in range(65, 91)]
     set_code = st.selectbox("📑 Question Booklet का Set Code चुनें (OMR पर लिखा कोड):", set_options, index=0)
@@ -463,7 +474,10 @@ if st.session_state.paper:
 
         multiple_qs = [str(q) for q in range(1, 151) if omr_answers.get(q, "0") == "M"]
 
-        st.success(f"✅ मूल्यांकन तैयार है! (Set: {set_code} | Lang-1: {clean_lang1} | Lang-2: {clean_lang2})")
+        header_msg = f"✅ मूल्यांकन तैयार है! (Set: {set_code} | Lang-1: {clean_lang1} | Lang-2: {clean_lang2})"
+        if cand_name.strip():
+            header_msg = f"✅ अभ्यर्थी **{cand_name.strip().upper()}** का मूल्यांकन तैयार है! (Set: {set_code} | Lang-1: {clean_lang1} | Lang-2: {clean_lang2})"
+        st.success(header_msg)
 
         total_att, total_corr, total_inc = 0, 0, 0
         table_md = "| विषय (Subject) | कुल प्रश्न | हल किए (Attempted) | सही (Correct) | गलत (Incorrect) | प्राप्त अंक |\n|---|---|---|---|---|---|\n"
@@ -478,7 +492,6 @@ if st.session_state.paper:
                 valid_set = MULTI_ANS_MAP.get(c_code, set())
 
                 if u_val == "M":
-                    # Multiple bubbles filled: excluded from valid count, listed separately in notes
                     continue
                 elif u_val != "0":
                     att += 1
@@ -507,7 +520,7 @@ if st.session_state.paper:
             english_notes.append("- Clean OMR: No double or triple bubbles detected.")
 
         card_bytes = generate_watermarked_scorecard(
-            st.session_state.paper, set_code, clean_lang1, clean_lang2,
+            cand_name, cand_roll, st.session_state.paper, set_code, clean_lang1, clean_lang2,
             img_rows, total_att, total_corr, total_inc, english_notes
         )
 
@@ -515,12 +528,13 @@ if st.session_state.paper:
         st.image(card_bytes, caption=f"Web Copy - {DISPLAY_IDENTITY}", use_container_width=True)
 
         b64_img = base64.b64encode(card_bytes).decode()
+        safe_fname = re.sub(r'[^A-Za-z0-9_]', '_', cand_name.strip()) if cand_name.strip() else "Candidate"
         btn_col1, btn_col2 = st.columns(2)
         with btn_col1:
             st.download_button(
                 label="📥 स्कोरकार्ड डाउनलोड करें (Download)",
                 data=card_bytes,
-                file_name="CTET_Scorecard_Ayaz_Asif.png",
+                file_name=f"CTET_Scorecard_{safe_fname}_Ayaz_Asif.png",
                 mime="image/png",
                 use_container_width=True
             )

@@ -131,7 +131,7 @@ def load_omr_as_bgr(file_bytes, filename):
     file_arr = np.frombuffer(file_bytes, np.uint8)
     return cv2.imdecode(file_arr, cv2.IMREAD_COLOR)
 
-def read_omr_row_by_row(file_bytes, filename):
+def extract_omr_choices(file_bytes, filename):
     img = load_omr_as_bgr(file_bytes, filename)
     if img is None:
         return {q: "0" for q in range(1, 151)}
@@ -139,6 +139,7 @@ def read_omr_row_by_row(file_bytes, filename):
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
 
+    # Locate the 001-150 Answer Grid Box
     _, bin_edges = cv2.threshold(gray, 165, 255, cv2.THRESH_BINARY_INV)
     contours, _ = cv2.findContours(bin_edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
@@ -195,8 +196,7 @@ def read_omr_row_by_row(file_bytes, filename):
     snap_radius_sq = (max(8, int(rw * 0.014))) ** 2
     sample_rad = max(5, int(min(col_w * 0.085, row_step * 0.34)))
 
-    recorded_responses = {}
-
+    raw_scores = {}
     for col_idx in range(5):
         col_left = col_idx * col_w
         first_b_x = col_left + col_w * 0.380
@@ -223,19 +223,40 @@ def read_omr_row_by_row(file_bytes, filename):
                 ratio = (np.count_nonzero(patch) / float(patch.size)) if patch.size > 0 else 0.0
                 row_vals.append(ratio)
 
-            s_vals = sorted(row_vals, reverse=True)
-            top1, top2, min_empty = s_vals[0], s_vals[1], s_vals[3]
+            raw_scores[q_num] = row_vals
 
-            # Lowered blank threshold to 0.055 so even lightly shaded bubbles (like Q136/Q143) are counted
-            if (top1 - min_empty) < 0.055:
-                recorded_responses[q_num] = "0"
-            elif (top2 - min_empty) >= 0.25 and (top2 >= top1 * 0.72):
-                recorded_responses[q_num] = "M"
-            elif (top2 - min_empty) >= 0.16:
-                recorded_responses[q_num] = "S"
-            else:
-                chosen_opt = int(np.argmax(row_vals)) + 1
-                recorded_responses[q_num] = str(chosen_opt)
+    # Dynamic sheet-wide calibration for solid filled bubbles vs empty/scratched bubbles
+    all_max = [max(v) for v in raw_scores.values()]
+    all_min = [min(v) for v in raw_scores.values()]
+    empty_base = float(np.median(all_min))
+    filled_med = float(np.percentile(all_max, 55))
+
+    # Threshold for a solidly filled bubble (ignores light scratches and counts full bubbles)
+    solid_filled_thresh = max(empty_base + 0.14, (empty_base + filled_med) * 0.48)
+    # Threshold to detect if a row has any marked answer at all (even lightly shaded)
+    any_mark_thresh = max(empty_base + 0.06, (empty_base + filled_med) * 0.26)
+
+    recorded_responses = {}
+    for q_num in range(1, 151):
+        vals = raw_scores[q_num]
+        s_vals = sorted(vals, reverse=True)
+        top1, top2 = s_vals[0], s_vals[1]
+
+        solid_opts = [i + 1 for i, v in enumerate(vals) if v >= solid_filled_thresh]
+
+        # If 2 or 3 bubbles are solidly darkened in the same question -> Multiple ('M')
+        if len(solid_opts) >= 2 and (top2 >= top1 * 0.75):
+            recorded_responses[q_num] = "M"
+        # If 1 bubble is solidly darkened (even if another has a scratch/erasure) -> count the darkened bubble!
+        elif len(solid_opts) >= 1:
+            chosen_opt = int(np.argmax(vals)) + 1
+            recorded_responses[q_num] = str(chosen_opt)
+        # If no bubble hit solid threshold, check if there's a lightly shaded single bubble
+        elif top1 >= any_mark_thresh and (top1 - top2) >= 0.04:
+            chosen_opt = int(np.argmax(vals)) + 1
+            recorded_responses[q_num] = str(chosen_opt)
+        else:
+            recorded_responses[q_num] = "0"
 
     return recorded_responses
 
@@ -393,7 +414,7 @@ if st.session_state.paper:
             if len(official_answers) < 90:
                 st.error(f"⚠️ इस Answer Key PDF में Set '{set_code}' या चुनी गई भाषा ({clean_lang1}/{clean_lang2}) का डेटा नहीं मिला। कृपया सही Set Code या सही PDF जांचें।")
             else:
-                omr_answers = read_omr_row_by_row(omr_bytes, omr_file.name)
+                omr_answers = extract_omr_choices(omr_bytes, omr_file.name)
                 st.session_state.scanned_omr = omr_answers
                 st.session_state.official_ans = official_answers
 
@@ -403,8 +424,8 @@ if st.session_state.paper:
         clean_lang2 = lang2.split(" (")[0]
 
         with st.expander("✏️ 1-क्लिक सुधार बॉक्स (यदि किसी प्रश्न का गोला बदलना हो तो यहाँ क्लिक करें)", expanded=False):
-            st.caption("संकेत: 1, 2, 3, 4 = रंगा हुआ गोला | 0 = खाली | M = 2+ गोले रंगे | S = खुरचा हुआ गोला")
-            valid_choices = ["0", "1", "2", "3", "4", "M", "S"]
+            st.caption("संकेत: 1, 2, 3, 4 = रंगा हुआ गोला | 0 = खाली | M = 2 या 3 गोले रंगे गए")
+            valid_choices = ["0", "1", "2", "3", "4", "M"]
             updated_omr = dict(st.session_state.scanned_omr)
 
             for block_start in range(1, 151, 30):
@@ -440,13 +461,7 @@ if st.session_state.paper:
                 (f"Language-II: {clean_lang2} (Q.121-150)", f"भाषा-II: {clean_lang2} (Q. 121–150)", 121, 150),
             ]
 
-        multiple_qs, scratched_qs = [], []
-        for q in range(1, 151):
-            val = omr_answers.get(q, "0")
-            if val == "M":
-                multiple_qs.append(str(q))
-            elif val == "S":
-                scratched_qs.append(str(q))
+        multiple_qs = [str(q) for q in range(1, 151) if omr_answers.get(q, "0") == "M"]
 
         st.success(f"✅ मूल्यांकन तैयार है! (Set: {set_code} | Lang-1: {clean_lang1} | Lang-2: {clean_lang2})")
 
@@ -462,7 +477,10 @@ if st.session_state.paper:
                 c_code = str(official_answers.get(q, "")).strip()
                 valid_set = MULTI_ANS_MAP.get(c_code, set())
 
-                if u_val != "0":
+                if u_val == "M":
+                    # Multiple bubbles filled: excluded from valid count, listed separately in notes
+                    continue
+                elif u_val != "0":
                     att += 1
                     if u_val in {"1", "2", "3", "4"} and int(u_val) in valid_set:
                         corr += 1
@@ -482,14 +500,11 @@ if st.session_state.paper:
         st.markdown("### 📌 विशेष OMR ऑडिट नोट (Special Notes):")
         english_notes = []
         if multiple_qs:
-            st.warning(f"⚠️ **एक से अधिक गोले (2 या 3 गोले):** प्रश्न संख्या **{', '.join(multiple_qs)}** पर एक से अधिक गोले रंगे गए हैं, इसलिए आयोग के नियमनुसार इन्हें काउंट नहीं किया गया है (0 अंक)।")
-            english_notes.append(f"- Multiple bubbles filled on Q.No: {', '.join(multiple_qs)} (Not counted / 0 Marks)")
-        if scratched_qs:
-            st.error(f"🚫 **खुरचा / मिटाया हुआ गोला (Scratched/Erased):** प्रश्न संख्या **{', '.join(scratched_qs)}** पर ब्लेड/नाखून से गोला खुरचा या मिटाया गया है, इसलिए इसे अमान्य माना गया है (0 अंक)।")
-            english_notes.append(f"- Scratched/Erased bubble detected on Q.No: {', '.join(scratched_qs)} (Invalid / 0 Marks)")
-        if not (multiple_qs or scratched_qs):
-            st.info("✅ आपकी OMR शीट में कोई भी दोहरा (Multiple) या खुरचा हुआ (Scratched) गोला नहीं पाया गया।")
-            english_notes.append("- Clean OMR: No multiple or scratched bubbles detected.")
+            st.warning(f"⚠️ **एक ही प्रश्न में 2 या 3 गोले रंगे गए:** प्रश्न संख्या **{', '.join(multiple_qs)}** पर एक से अधिक गोले रंगे गए हैं, इसलिए इन्हें अलग कर दिया गया है (काउंट नहीं किया गया)।")
+            english_notes.append(f"- Double/Triple bubbles filled on Q.No: {', '.join(multiple_qs)} (Excluded from count)")
+        else:
+            st.info("✅ आपकी OMR शीट में किसी भी प्रश्न पर एक से अधिक (Double/Triple) गोले नहीं पाए गए।")
+            english_notes.append("- Clean OMR: No double or triple bubbles detected.")
 
         card_bytes = generate_watermarked_scorecard(
             st.session_state.paper, set_code, clean_lang1, clean_lang2,
@@ -529,9 +544,7 @@ if st.session_state.paper:
                 if u_val == "0":
                     status = "⚪ छोड़ा"
                 elif u_val == "M":
-                    status = "⚠️ 2+ गोले"
-                elif u_val == "S":
-                    status = "🚫 खुरचा हुआ"
+                    status = "⚠️ 2+ गोले (अलग किया गया)"
                 elif int(u_val) in valid_set:
                     status = "✅ सही"
                 else:

@@ -154,11 +154,10 @@ def scan_cbse_official_omr(file_bytes):
         x, y, cw, ch = cv2.boundingRect(c)
         if min_d <= cw <= max_d and min_d <= ch <= max_d and 0.78 <= (cw / float(ch)) <= 1.28:
             cy_pt = y + ch / 2.0
-            # Exclude top header text strip
             if cy_pt > rh * 0.035:
                 detected_circles.append((x + cw / 2.0, cy_pt))
 
-    # Lock exact Y-span of the 30 rows using detected circles (eliminates bottom drift!)
+    # Lock exact Y-span of the 30 rows using detected circles
     if len(detected_circles) >= 60:
         ys = sorted([p[1] for p in detected_circles])
         first_row_y = float(np.percentile(ys, 1.5))
@@ -207,15 +206,14 @@ def scan_cbse_official_omr(file_bytes):
             raw_scores[q_num] = row_vals
             bubble_coords[q_num] = row_pts
 
-    # Dynamically compute filled threshold from the sheet's own ink contrast
+    # Updated sensitive thresholds so lightly shaded bubbles (>1/3) are also accurately counted
     all_max = [max(v) for v in raw_scores.values()]
     all_min = [min(v) for v in raw_scores.values()]
     empty_base = float(np.median(all_min))
     filled_med = float(np.percentile(all_max, 55))
 
-    # Generous threshold so all >1/3 shaded bubbles are counted accurately without false 'D' flags
-    filled_thresh = max(empty_base + 0.14, (empty_base + filled_med) * 0.44)
-    partial_thresh = empty_base + (filled_thresh - empty_base) * 0.55
+    filled_thresh = max(empty_base + 0.09, (empty_base + filled_med) * 0.34)
+    partial_thresh = empty_base + (filled_thresh - empty_base) * 0.65
 
     omr_results = {}
     draw_r = max(6, int(rw * 0.011))

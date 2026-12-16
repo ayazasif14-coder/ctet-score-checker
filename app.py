@@ -52,22 +52,26 @@ def get_font(size, bold=True):
 def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang1_code, lang1_name, lang2_code, lang2_name):
     reader = PdfReader(io.BytesIO(pdf_bytes))
     ans_dict = {}
+    fallback_main = {}
     is_p1 = "Paper-1" in paper_type
+    target_set = set_code.strip().upper()
 
     for page in reader.pages:
         text = page.extract_text() or ""
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        header = " ".join(lines[:6]).upper()
+        header = " ".join(lines[:8]).upper()
 
-        if is_p1 and ("PAPER-II" in header or "PAPER II" in header or "PAPER - II" in header):
+        has_p2 = bool(re.search(r'PAPER[\s\-]*II\b|PAPER[\s\-]*2\b', header))
+        has_p1 = bool(re.search(r'PAPER[\s\-]*I\b|PAPER[\s\-]*1\b', header)) and not has_p2
+
+        if is_p1 and has_p2:
             continue
-        if (not is_p1) and ("PAPER-I " in header or "PAPER I " in header or "PAPER-I-" in header):
-            if "PAPER-II" not in header and "PAPER II" not in header:
-                continue
+        if (not is_p1) and has_p1:
+            continue
 
-        set_pattern = rf'\bSET\s*[:\-]*\s*{re.escape(set_code.upper())}\b'
-        has_set_label = bool(re.search(r'\bSET\b', header))
-        if has_set_label and not re.search(set_pattern, header):
+        set_pattern = rf'\bSET[\s:\-]+{re.escape(target_set)}\b'
+        has_set_word = bool(re.search(r'\bSET\b', header))
+        if has_set_word and not re.search(set_pattern, header):
             continue
 
         pairs = re.findall(r'\|\s*(\d{1,3})\s+([1-4A-FZ9])\s*(?=\|)', text)
@@ -79,18 +83,26 @@ def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang
         q_nums = [int(p[0]) for p in pairs]
         min_q = min(q_nums)
 
-        is_lang1 = (f"-{lang1_code}-" in header) or (f"-{lang1_code} " in header) or (lang1_name.upper() in header)
-        is_lang2 = (f"-{lang2_code}-" in header) or (f"-{lang2_code} " in header) or (lang2_name.upper() in header)
+        l1_pattern = rf'(?:^|[\s\-:]){re.escape(lang1_code)}(?:$|[\s\-:])|\b{re.escape(lang1_name.upper())}\b'
+        l2_pattern = rf'(?:^|[\s\-:]){re.escape(lang2_code)}(?:$|[\s\-:])|\b{re.escape(lang2_name.upper())}\b'
+
+        is_lang1 = bool(re.search(l1_pattern, header)) and (min_q >= 60 or "-" in header)
+        is_lang2 = bool(re.search(l2_pattern, header)) and (min_q >= 60 or "-" in header)
 
         is_main = False
-        if not is_lang1 and not is_lang2 and min_q <= 30:
+        if not is_lang1 and not is_lang2 and min_q <= 35:
             if is_p1:
                 is_main = True
             else:
-                if "Mathematics" in subject_name and ("MATH" in header or "SCIENCE" in header or "MAIN" in header):
+                if "Mathematics" in subject_name and any(k in header for k in ["MATH", "SCIENCE", "MAIN"]):
                     is_main = True
-                elif "Social" in subject_name and ("SOCIAL" in header or "MAIN" in header):
+                elif "Social" in subject_name and any(k in header for k in ["SOCIAL", "SST", "MAIN"]):
                     is_main = True
+                else:
+                    for q_str, val in pairs:
+                        q = int(q_str)
+                        if 1 <= q <= 90:
+                            fallback_main[q] = val
 
         for q_str, val in pairs:
             q = int(q_str)
@@ -99,6 +111,11 @@ def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang
             if is_lang1 and 91 <= q <= 120:
                 ans_dict[q] = val
             if is_lang2 and 121 <= q <= 150:
+                ans_dict[q] = val
+
+    if not is_p1:
+        for q, val in fallback_main.items():
+            if q not in ans_dict:
                 ans_dict[q] = val
 
     return ans_dict
@@ -209,7 +226,8 @@ def scan_cbse_official_omr(file_bytes):
     empty_base = float(np.median(all_min))
     filled_med = float(np.percentile(all_max, 55))
 
-    filled_thresh = max(empty_base + 0.11, (empty_base + filled_med) * 0.38)
+    # Calibrated threshold: counts lightly shaded bubbles like Q.136 while keeping Q.75 scratch alert accurate
+    filled_thresh = max(empty_base + 0.095, (empty_base + filled_med) * 0.33)
     partial_thresh = empty_base + (filled_thresh - empty_base) * 0.65
 
     omr_results = {}
@@ -223,7 +241,6 @@ def scan_cbse_official_omr(file_bytes):
         dark_opts = [i + 1 for i, v in enumerate(vals) if v >= filled_thresh]
         partial_opts = [i + 1 for i, v in enumerate(vals) if partial_thresh <= v < filled_thresh]
 
-        # Strictly detect scratched/erased bubble only when a second bubble has clear residue well above empty circle rings
         is_scratched = False
         if len(dark_opts) == 1 and (top2 >= empty_base + 0.16):
             is_scratched = True

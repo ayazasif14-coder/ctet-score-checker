@@ -131,7 +131,11 @@ def load_omr_as_bgr(file_bytes, filename):
     file_arr = np.frombuffer(file_bytes, np.uint8)
     return cv2.imdecode(file_arr, cv2.IMREAD_COLOR)
 
-def extract_omr_choices(file_bytes, filename):
+def extract_omr_question_by_question(file_bytes, filename):
+    """
+    Reads Q1 to Q150 strictly question-by-question by comparing the 4 options (1, 2, 3, 4)
+    inside each individual question against the empty options of that same question.
+    """
     img = load_omr_as_bgr(file_bytes, filename)
     if img is None:
         return {q: "0" for q in range(1, 151)}
@@ -139,6 +143,7 @@ def extract_omr_choices(file_bytes, filename):
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
 
+    # Locate the 001-150 Answer Grid Box
     _, bin_edges = cv2.threshold(gray, 165, 255, cv2.THRESH_BINARY_INV)
     contours, _ = cv2.findContours(bin_edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
@@ -161,14 +166,13 @@ def extract_omr_choices(file_bytes, filename):
     roi_gray = gray[by:by + bh, bx:bx + bw]
     rh, rw = roi_gray.shape
 
+    # Normalize local brightness across all 5 columns equally
     bg = cv2.GaussianBlur(roi_gray, (41, 41), 0)
     norm = cv2.divide(roi_gray, bg, scale=255)
-    _, ink = cv2.threshold(norm, 194, 255, cv2.THRESH_BINARY_INV)
+    # Invert grayscale so ink darkness is measured continuously (0 to 255) without harsh cutoff
+    inv_gray = 255 - norm
 
-    h_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, rw // 18), 1)))
-    v_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, rh // 18))))
-    clean_ink = cv2.subtract(ink, cv2.bitwise_or(h_lines, v_lines))
-
+    # Detect actual circle centers inside the locked answer grid
     edges = cv2.Canny(norm, 45, 140)
     cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     min_d = max(10, int(rw * 0.015))
@@ -193,77 +197,68 @@ def extract_omr_choices(file_bytes, filename):
 
     col_w = rw / 5.0
     snap_radius_sq = (max(8, int(rw * 0.014))) ** 2
-    sample_rad = max(5, int(min(col_w * 0.085, row_step * 0.34)))
+    sample_rad = max(5, int(min(col_w * 0.088, row_step * 0.35)))
 
-    raw_scores = {}
-    for col_idx in range(5):
+    recorded_responses = {}
+
+    for q_num in range(1, 151):
+        col_idx = (q_num - 1) // 30
+        row_idx = (q_num - 1) % 30
+
         col_left = col_idx * col_w
         first_b_x = col_left + col_w * 0.380
         b_step_x = (col_w * 0.542) / 3.0
+        est_y = first_row_y + row_idx * row_step
 
-        for row_idx in range(30):
-            q_num = col_idx * 30 + row_idx + 1
-            est_y = first_row_y + row_idx * row_step
+        # Read darkness of all 4 options (1, 2, 3, 4) for this exact question
+        opt_darkness = []
+        for opt_idx in range(4):
+            est_x = first_b_x + opt_idx * b_step_x
+            cx, cy = est_x, est_y
 
-            row_vals = []
-            for opt_idx in range(4):
-                est_x = first_b_x + opt_idx * b_step_x
-                cx, cy = est_x, est_y
+            if detected_circles:
+                nearest = min(detected_circles, key=lambda p: (p[0] - est_x) ** 2 + (p[1] - est_y) ** 2)
+                if (nearest[0] - est_x) ** 2 + (nearest[1] - est_y) ** 2 <= snap_radius_sq:
+                    cx, cy = nearest
 
-                if detected_circles:
-                    nearest = min(detected_circles, key=lambda p: (p[0] - est_x) ** 2 + (p[1] - est_y) ** 2)
-                    if (nearest[0] - est_x) ** 2 + (nearest[1] - est_y) ** 2 <= snap_radius_sq:
-                        cx, cy = nearest
+            icx, icy = int(round(cx)), int(round(cy))
+            y_a, y_b = max(0, icy - sample_rad), min(rh, icy + sample_rad + 1)
+            x_a, x_b = max(0, icx - sample_rad), min(rw, icx + sample_rad + 1)
+            patch = inv_gray[y_a:y_b, x_a:x_b]
 
-                icx, icy = int(round(cx)), int(round(cy))
-                y_a, y_b = max(0, icy - sample_rad), min(rh, icy + sample_rad + 1)
-                x_a, x_b = max(0, icx - sample_rad), min(rw, icx + sample_rad + 1)
-                patch = clean_ink[y_a:y_b, x_a:x_b]
-                ratio = (np.count_nonzero(patch) / float(patch.size)) if patch.size > 0 else 0.0
-                row_vals.append(ratio)
+            # Mean ink intensity inside bubble center
+            score = float(np.mean(patch)) if patch.size > 0 else 0.0
+            opt_darkness.append(score)
 
-            raw_scores[q_num] = row_vals
+        # Compare ONLY the 4 options of THIS question against each other
+        sorted_scores = sorted(opt_darkness, reverse=True)
+        highest = sorted_scores[0]
+        second = sorted_scores[1]
+        empty_baseline = float(np.median(sorted_scores[2:]))
 
-    all_max = [max(v) for v in raw_scores.values()]
-    all_min = [min(v) for v in raw_scores.values()]
-    empty_base = float(np.median(all_min))
-    filled_med = float(np.percentile(all_max, 55))
+        gain1 = highest - empty_baseline
+        gain2 = second - empty_baseline
 
-    # Sensitive calibration so lightly shaded bubbles in Q91-150 are also accurately captured
-    solid_filled_thresh = max(empty_base + 0.095, (empty_base + filled_med) * 0.33)
-    any_mark_thresh = max(empty_base + 0.045, (empty_base + filled_med) * 0.20)
-
-    recorded_responses = {}
-    for q_num in range(1, 151):
-        vals = raw_scores[q_num]
-        s_vals = sorted(vals, reverse=True)
-        top1, top2 = s_vals[0], s_vals[1]
-
-        solid_opts = [i + 1 for i, v in enumerate(vals) if v >= solid_filled_thresh]
-
-        if len(solid_opts) >= 2 and (top2 >= top1 * 0.78):
-            recorded_responses[q_num] = "M"
-        elif len(solid_opts) >= 1:
-            chosen_opt = int(np.argmax(vals)) + 1
-            recorded_responses[q_num] = str(chosen_opt)
-        elif top1 >= any_mark_thresh and (top1 - top2) >= 0.03:
-            chosen_opt = int(np.argmax(vals)) + 1
-            recorded_responses[q_num] = str(chosen_opt)
-        else:
+        # 1. If even the darkest option is barely darker than empty options -> Blank ('0')
+        if gain1 < 18.0:
             recorded_responses[q_num] = "0"
+        # 2. If 2 or 3 options in this same question are solidly darkened -> Multiple ('M')
+        elif gain2 >= 36.0 and (gain2 >= gain1 * 0.72):
+            recorded_responses[q_num] = "M"
+        # 3. Single darkened option (even if lightly shaded or another option has a light scratch)
+        else:
+            chosen_opt = int(np.argmax(opt_darkness)) + 1
+            recorded_responses[q_num] = str(chosen_opt)
 
     return recorded_responses
 
-def generate_watermarked_scorecard(cand_name, cand_roll, paper_name, set_code, lang1, lang2, rows_data, total_att, total_corr, total_inc, notes_list):
+def generate_watermarked_scorecard(paper_name, set_code, lang1, lang2, rows_data, total_att, total_corr, total_inc, notes_list):
     wrapped_notes = []
     for note in notes_list:
         wrapped_notes.extend(textwrap.wrap(note, width=88))
 
-    has_cand_info = bool(cand_name.strip() or cand_roll.strip())
-    extra_top = 38 if has_cand_info else 0
-
     width = 1000
-    height = 730 + extra_top + (len(wrapped_notes) * 32)
+    height = 730 + (len(wrapped_notes) * 32)
     img = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(img)
 
@@ -284,18 +279,10 @@ def generate_watermarked_scorecard(cand_name, cand_roll, paper_name, set_code, l
     draw.text((42, 38), "CTET OMR EVALUATION SCORECARD (WEB COPY)", fill="white", font=font_title)
     draw.text((42, 78), f"{DISPLAY_IDENTITY}   |   Date: {datetime.now().strftime('%d-%m-%Y %I:%M %p')}", fill="#dbeafe", font=font_sub)
 
-    cur_y = 148
-    if has_cand_info:
-        disp_name = cand_name.strip().upper() if cand_name.strip() else "N/A"
-        disp_roll = cand_roll.strip().upper() if cand_roll.strip() else "N/A"
-        draw.text((42, cur_y), f"Candidate Name: {disp_name}     |     Roll No.: {disp_roll}", fill="#1e3a8a", font=font_meta)
-        cur_y += 36
+    draw.text((42, 148), f"Exam: {paper_name}     |     Booklet Set: {set_code}", fill="#111827", font=font_meta)
+    draw.text((42, 180), f"Language-1 (Q.91-120): {lang1}     |     Language-2 (Q.121-150): {lang2}", fill="#111827", font=font_meta)
 
-    draw.text((42, cur_y), f"Exam: {paper_name}     |     Booklet Set: {set_code}", fill="#111827", font=font_meta)
-    cur_y += 32
-    draw.text((42, cur_y), f"Language-1 (Q.91-120): {lang1}     |     Language-2 (Q.121-150): {lang2}", fill="#111827", font=font_meta)
-
-    y = cur_y + 48
+    y = 228
     draw.rectangle([40, y, width - 40, y + 44], fill="#e0e7ff", outline="#1e3a8a", width=2)
     headers = ["Subject / Section", "Total Q", "Attempted", "Correct", "Incorrect", "Marks"]
     x_pos = [52, 435, 535, 655, 765, 880]
@@ -368,12 +355,6 @@ if st.session_state.paper:
     st.divider()
     st.subheader(f"🔹 {st.session_state.paper} स्कोर कैलकुलेटर")
 
-    c_col1, c_col2 = st.columns(2)
-    with c_col1:
-        cand_name = st.text_input("👤 अभ्यर्थी का नाम (Candidate Name - OMR के अनुसार):", placeholder="उदा. AYAZ ASIF")
-    with c_col2:
-        cand_roll = st.text_input("🔢 रोल नंबर (Roll Number - वैकल्पिक):", placeholder="उदा. 21045678")
-
     set_options = [chr(i) for i in range(65, 91)]
     set_code = st.selectbox("📑 Question Booklet का Set Code चुनें (OMR पर लिखा कोड):", set_options, index=0)
 
@@ -425,7 +406,7 @@ if st.session_state.paper:
             if len(official_answers) < 90:
                 st.error(f"⚠️ इस Answer Key PDF में Set '{set_code}' या चुनी गई भाषा ({clean_lang1}/{clean_lang2}) का डेटा नहीं मिला। कृपया सही Set Code या सही PDF जांचें।")
             else:
-                omr_answers = extract_omr_choices(omr_bytes, omr_file.name)
+                omr_answers = extract_omr_question_by_question(omr_bytes, omr_file.name)
                 st.session_state.scanned_omr = omr_answers
                 st.session_state.official_ans = official_answers
 
@@ -474,10 +455,7 @@ if st.session_state.paper:
 
         multiple_qs = [str(q) for q in range(1, 151) if omr_answers.get(q, "0") == "M"]
 
-        header_msg = f"✅ मूल्यांकन तैयार है! (Set: {set_code} | Lang-1: {clean_lang1} | Lang-2: {clean_lang2})"
-        if cand_name.strip():
-            header_msg = f"✅ अभ्यर्थी **{cand_name.strip().upper()}** का मूल्यांकन तैयार है! (Set: {set_code} | Lang-1: {clean_lang1} | Lang-2: {clean_lang2})"
-        st.success(header_msg)
+        st.success(f"✅ मूल्यांकन तैयार है! (Set: {set_code} | Lang-1: {clean_lang1} | Lang-2: {clean_lang2})")
 
         total_att, total_corr, total_inc = 0, 0, 0
         table_md = "| विषय (Subject) | कुल प्रश्न | हल किए (Attempted) | सही (Correct) | गलत (Incorrect) | प्राप्त अंक |\n|---|---|---|---|---|---|\n"
@@ -520,7 +498,7 @@ if st.session_state.paper:
             english_notes.append("- Clean OMR: No double or triple bubbles detected.")
 
         card_bytes = generate_watermarked_scorecard(
-            cand_name, cand_roll, st.session_state.paper, set_code, clean_lang1, clean_lang2,
+            st.session_state.paper, set_code, clean_lang1, clean_lang2,
             img_rows, total_att, total_corr, total_inc, english_notes
         )
 
@@ -528,13 +506,12 @@ if st.session_state.paper:
         st.image(card_bytes, caption=f"Web Copy - {DISPLAY_IDENTITY}", use_container_width=True)
 
         b64_img = base64.b64encode(card_bytes).decode()
-        safe_fname = re.sub(r'[^A-Za-z0-9_]', '_', cand_name.strip()) if cand_name.strip() else "Candidate"
         btn_col1, btn_col2 = st.columns(2)
         with btn_col1:
             st.download_button(
                 label="📥 स्कोरकार्ड डाउनलोड करें (Download)",
                 data=card_bytes,
-                file_name=f"CTET_Scorecard_{safe_fname}_Ayaz_Asif.png",
+                file_name="CTET_Scorecard_Ayaz_Asif.png",
                 mime="image/png",
                 use_container_width=True
             )

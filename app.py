@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader
+import fitz
 import io
 import re
 import base64
@@ -49,9 +50,9 @@ def get_font(size, bold=True):
     except TypeError:
         return ImageFont.load_default()
 
-def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang1_code, lang1_name, lang2_code, lang2_name):
+def build_official_answer_key(pdf_bytes, set_code, paper_type, subject_name, lang1_code, lang1_name, lang2_code, lang2_name):
     reader = PdfReader(io.BytesIO(pdf_bytes))
-    ans_dict = {}
+    official_key = {}
     fallback_main = {}
     is_p1 = "Paper-1" in paper_type
     target_set = set_code.strip().upper()
@@ -59,17 +60,17 @@ def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang
     for page in reader.pages:
         text = page.extract_text() or ""
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        header = " ".join(lines[:8]).upper()
+        header = " ".join(lines[:7]).upper()
 
-        has_p2 = bool(re.search(r'PAPER[\s\-]*II\b|PAPER[\s\-]*2\b', header))
-        has_p1 = bool(re.search(r'PAPER[\s\-]*I\b|PAPER[\s\-]*1\b', header)) and not has_p2
+        has_p2 = bool(re.search(r'PAPER[\s\-]*II(?![A-Z])|PAPER[\s\-]*2(?![0-9])', header))
+        has_p1 = bool(re.search(r'PAPER[\s\-]*I(?![IV0-9])|PAPER[\s\-]*1(?![0-9])', header))
 
         if is_p1 and has_p2:
             continue
         if (not is_p1) and has_p1:
             continue
 
-        set_pattern = rf'\bSET[\s:\-]+{re.escape(target_set)}\b'
+        set_pattern = rf'\bSET[\s:\-]+{re.escape(target_set)}(?![A-Z0-9])'
         has_set_word = bool(re.search(r'\bSET\b', header))
         if has_set_word and not re.search(set_pattern, header):
             continue
@@ -86,18 +87,18 @@ def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang
         l1_pattern = rf'(?:^|[\s\-:]){re.escape(lang1_code)}(?:$|[\s\-:])|\b{re.escape(lang1_name.upper())}\b'
         l2_pattern = rf'(?:^|[\s\-:]){re.escape(lang2_code)}(?:$|[\s\-:])|\b{re.escape(lang2_name.upper())}\b'
 
-        is_lang1 = bool(re.search(l1_pattern, header)) and (min_q >= 60 or "-" in header)
-        is_lang2 = bool(re.search(l2_pattern, header)) and (min_q >= 60 or "-" in header)
+        is_lang1_page = bool(re.search(l1_pattern, header)) and (min_q >= 60 or "-" in header)
+        is_lang2_page = bool(re.search(l2_pattern, header)) and (min_q >= 60 or "-" in header)
 
-        is_main = False
-        if not is_lang1 and not is_lang2 and min_q <= 35:
+        is_main_page = False
+        if not is_lang1_page and not is_lang2_page and min_q <= 35:
             if is_p1:
-                is_main = True
+                is_main_page = True
             else:
                 if "Mathematics" in subject_name and any(k in header for k in ["MATH", "SCIENCE", "MAIN"]):
-                    is_main = True
+                    is_main_page = True
                 elif "Social" in subject_name and any(k in header for k in ["SOCIAL", "SST", "MAIN"]):
-                    is_main = True
+                    is_main_page = True
                 else:
                     for q_str, val in pairs:
                         q = int(q_str)
@@ -106,25 +107,35 @@ def extract_answers_from_pdf(pdf_bytes, set_code, paper_type, subject_name, lang
 
         for q_str, val in pairs:
             q = int(q_str)
-            if is_main and 1 <= q <= 90:
-                ans_dict[q] = val
-            if is_lang1 and 91 <= q <= 120:
-                ans_dict[q] = val
-            if is_lang2 and 121 <= q <= 150:
-                ans_dict[q] = val
+            if is_main_page and 1 <= q <= 90:
+                official_key[q] = val
+            if is_lang1_page and 91 <= q <= 120:
+                official_key[q] = val
+            if is_lang2_page and 121 <= q <= 150:
+                official_key[q] = val
 
     if not is_p1:
         for q, val in fallback_main.items():
-            if q not in ans_dict:
-                ans_dict[q] = val
+            if q not in official_key:
+                official_key[q] = val
 
-    return ans_dict
+    return official_key
 
-def scan_cbse_official_omr(file_bytes):
+def load_omr_as_bgr(file_bytes, filename):
+    if filename.lower().endswith(".pdf"):
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        # Pick the page containing the answer grid (usually page 2 if 2-page PDF, or page 1)
+        page_idx = 1 if len(doc) > 1 else 0
+        pix = doc[page_idx].get_pixmap(dpi=200)
+        img_arr = np.frombuffer(pix.tobytes("png"), np.uint8)
+        return cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
     file_arr = np.frombuffer(file_bytes, np.uint8)
-    img = cv2.imdecode(file_arr, cv2.IMREAD_COLOR)
+    return cv2.imdecode(file_arr, cv2.IMREAD_COLOR)
+
+def read_omr_row_by_row(file_bytes, filename):
+    img = load_omr_as_bgr(file_bytes, filename)
     if img is None:
-        return {q: "0" for q in range(1, 151)}, None
+        return {q: "0" for q in range(1, 151)}
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
@@ -137,15 +148,16 @@ def scan_cbse_official_omr(file_bytes):
     for c in contours:
         x, y, bw, bh = cv2.boundingRect(c)
         area = bw * bh
-        if (0.58 * w <= bw <= 0.76 * w) and (0.48 * h <= bh <= 0.64 * h) and (0.18 * w <= x <= 0.30 * w) and (0.26 * h <= y <= 0.36 * h):
+        if (0.58 * w <= bw <= 0.78 * w) and (0.46 * h <= bh <= 0.66 * h) and (0.16 * w <= x <= 0.32 * w) and (0.24 * h <= y <= 0.38 * h):
             if area > best_area:
                 best_area = area
                 answer_box = (x, y, bw, bh)
 
     if answer_box is not None:
         bx, by, bw, bh = answer_box
+        bw = min(w - bx, bw + 6)
     else:
-        bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.678), int(h * 0.546)
+        bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.684), int(h * 0.546)
 
     roi_gray = gray[by:by + bh, bx:bx + bw]
     rh, rw = roi_gray.shape
@@ -181,25 +193,21 @@ def scan_cbse_official_omr(file_bytes):
         row_step = (last_row_y - first_row_y) / 29.0
 
     col_w = rw / 5.0
-    preview_img = img.copy()
-    cv2.rectangle(preview_img, (bx, by), (bx + bw, by + bh), (255, 0, 0), 3)
-
-    raw_scores = {}
-    bubble_coords = {}
     snap_radius_sq = (max(8, int(rw * 0.014))) ** 2
     sample_rad = max(5, int(min(col_w * 0.085, row_step * 0.34)))
 
+    recorded_responses = {}
+
     for col_idx in range(5):
         col_left = col_idx * col_w
-        first_b_x = col_left + col_w * 0.382
-        b_step_x = (col_w * 0.545) / 3.0
+        first_b_x = col_left + col_w * 0.380
+        b_step_x = (col_w * 0.542) / 3.0
 
         for row_idx in range(30):
             q_num = col_idx * 30 + row_idx + 1
             est_y = first_row_y + row_idx * row_step
 
             row_vals = []
-            row_pts = []
             for opt_idx in range(4):
                 est_x = first_b_x + opt_idx * b_step_x
                 cx, cy = est_x, est_y
@@ -213,63 +221,23 @@ def scan_cbse_official_omr(file_bytes):
                 y_a, y_b = max(0, icy - sample_rad), min(rh, icy + sample_rad + 1)
                 x_a, x_b = max(0, icx - sample_rad), min(rw, icx + sample_rad + 1)
                 patch = clean_ink[y_a:y_b, x_a:x_b]
-
                 ratio = (np.count_nonzero(patch) / float(patch.size)) if patch.size > 0 else 0.0
                 row_vals.append(ratio)
-                row_pts.append((bx + icx, by + icy))
 
-            raw_scores[q_num] = row_vals
-            bubble_coords[q_num] = row_pts
+            s_vals = sorted(row_vals, reverse=True)
+            top1, top2, min_empty = s_vals[0], s_vals[1], s_vals[3]
 
-    all_max = [max(v) for v in raw_scores.values()]
-    all_min = [min(v) for v in raw_scores.values()]
-    empty_base = float(np.median(all_min))
-    filled_med = float(np.percentile(all_max, 55))
+            if (top1 - min_empty) < 0.14:
+                recorded_responses[q_num] = "0"
+            elif (top2 - min_empty) >= 0.24 and (top2 >= top1 * 0.72):
+                recorded_responses[q_num] = "M"
+            elif (top2 - min_empty) >= 0.14:
+                recorded_responses[q_num] = "S"
+            else:
+                chosen_opt = int(np.argmax(row_vals)) + 1
+                recorded_responses[q_num] = str(chosen_opt)
 
-    # Calibrated threshold: counts lightly shaded bubbles like Q.136 while keeping Q.75 scratch alert accurate
-    filled_thresh = max(empty_base + 0.095, (empty_base + filled_med) * 0.33)
-    partial_thresh = empty_base + (filled_thresh - empty_base) * 0.65
-
-    omr_results = {}
-    draw_r = max(6, int(rw * 0.011))
-    for q_num in range(1, 151):
-        vals = raw_scores[q_num]
-        pts = bubble_coords[q_num]
-        s_vals = sorted(vals, reverse=True)
-        top1, top2 = s_vals[0], s_vals[1]
-
-        dark_opts = [i + 1 for i, v in enumerate(vals) if v >= filled_thresh]
-        partial_opts = [i + 1 for i, v in enumerate(vals) if partial_thresh <= v < filled_thresh]
-
-        is_scratched = False
-        if len(dark_opts) == 1 and (top2 >= empty_base + 0.16):
-            is_scratched = True
-        elif len(dark_opts) == 2 and (top1 - top2) > 0.16:
-            is_scratched = True
-
-        if len(dark_opts) >= 2 and not is_scratched:
-            omr_results[q_num] = "M"
-            for opt in dark_opts:
-                cv2.circle(preview_img, pts[opt - 1], draw_r, (0, 165, 255), 2)
-        elif is_scratched:
-            omr_results[q_num] = "S"
-            for opt in dark_opts:
-                cv2.circle(preview_img, pts[opt - 1], draw_r, (0, 0, 255), 2)
-        elif len(dark_opts) == 1:
-            best_opt = dark_opts[0]
-            omr_results[q_num] = str(best_opt)
-            cv2.circle(preview_img, pts[best_opt - 1], draw_r, (0, 200, 0), 2)
-        elif len(partial_opts) >= 1:
-            omr_results[q_num] = "D"
-            cv2.circle(preview_img, pts[partial_opts[0] - 1], draw_r, (255, 0, 255), 2)
-        else:
-            omr_results[q_num] = "0"
-
-    py1, py2 = max(0, by - 25), min(h, by + bh + 25)
-    px1, px2 = max(0, bx - 25), min(w, bx + bw + 25)
-    grid_preview = preview_img[py1:py2, px1:px2]
-    _, p_buf = cv2.imencode(".jpg", grid_preview, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-    return omr_results, p_buf.tobytes()
+    return recorded_responses
 
 def generate_watermarked_scorecard(paper_name, set_code, lang1, lang2, rows_data, total_att, total_corr, total_inc, notes_list):
     wrapped_notes = []
@@ -359,8 +327,6 @@ if "scanned_omr" not in st.session_state:
     st.session_state.scanned_omr = None
 if "official_ans" not in st.session_state:
     st.session_state.official_ans = None
-if "preview_bytes" not in st.session_state:
-    st.session_state.preview_bytes = None
 
 col1, col2 = st.columns(2)
 with col1:
@@ -404,9 +370,9 @@ if st.session_state.paper:
         lang2 = st.selectbox("🗣️ Language-2 (प्र. 121 से 150) चुनें:", lang_options, index=1)
 
     ans_pdf = st.file_uploader("1️⃣ Official Answer Key PDF अटैच करें (सभी सेट और भाषाओं वाली)", type=["pdf"])
-    omr_file = st.file_uploader("2️⃣ आयोग से डाउनलोड की गई OMR कॉपी अटैच करें (JPG/PNG)", type=["jpg", "jpeg", "png"])
+    omr_file = st.file_uploader("2️⃣ आयोग से डाउनलोड की गई OMR कॉपी अटैच करें (JPG / PNG / PDF)", type=["jpg", "jpeg", "png", "pdf"])
 
-    if st.button("⚡ 1 सेकंड में स्कैन करें (Instant Scan & Calculate)", type="primary"):
+    if st.button("⚡ तुरंत स्कोर चेक करें (Instant Match & Calculate)", type="primary"):
         if lang1 == lang2:
             st.warning("⚠️ Language-1 और Language-2 एक ही भाषा नहीं हो सकतीं। कृपया दो अलग-अलग भाषाएं चुनें।")
         elif not ans_pdf or not omr_file:
@@ -421,29 +387,24 @@ if st.session_state.paper:
             clean_lang2 = lang2.split(" (")[0]
             lang2_code = lang2.split("(")[1].replace(")", "")
 
-            official_answers = extract_answers_from_pdf(
+            official_answers = build_official_answer_key(
                 ans_bytes, set_code, st.session_state.paper, clean_subject, lang1_code, clean_lang1, lang2_code, clean_lang2
             )
             if len(official_answers) < 90:
-                st.error(f"⚠️ इस Answer Key PDF में Set '{set_code}' या चुनी गई भाषा ({clean_lang1}/{clean_lang2}) का डेटा नहीं मिला। कृपया सही Set Code जांचें।")
+                st.error(f"⚠️ इस Answer Key PDF में Set '{set_code}' या चुनी गई भाषा ({clean_lang1}/{clean_lang2}) का डेटा नहीं मिला। कृपया सही Set Code या सही PDF जांचें।")
             else:
-                omr_answers, prev_img = scan_cbse_official_omr(omr_bytes)
+                omr_answers = read_omr_row_by_row(omr_bytes, omr_file.name)
                 st.session_state.scanned_omr = omr_answers
                 st.session_state.official_ans = official_answers
-                st.session_state.preview_bytes = prev_img
 
     if st.session_state.scanned_omr and st.session_state.official_ans:
         clean_subject = paper2_subject.split(" (")[0] if paper2_subject else "Mathematics & EVS"
         clean_lang1 = lang1.split(" (")[0]
         clean_lang2 = lang2.split(" (")[0]
 
-        if st.session_state.preview_bytes:
-            with st.expander("🟢 OMR स्कैन विज़ुअल जांच (केवल 001 से 150 बॉक्स का लाइव स्कैन देखें)", expanded=False):
-                st.image(st.session_state.preview_bytes, caption="नीला बॉक्स = 001-150 क्षेत्र | हरा = सामान्य गोला | नारंगी = 2+ गोले | लाल = खुरचा हुआ", use_container_width=True)
-
         with st.expander("✏️ 1-क्लिक सुधार बॉक्स (यदि किसी प्रश्न का गोला बदलना हो तो यहाँ क्लिक करें)", expanded=False):
-            st.caption("संकेत: 1, 2, 3, 4 = विकल्प | 0 = खाली | M = 2+ गोले | S = खुरचा हुआ | D = अधूरा गोला")
-            valid_choices = ["0", "1", "2", "3", "4", "M", "S", "D"]
+            st.caption("संकेत: 1, 2, 3, 4 = रंगा हुआ गोला | 0 = खाली | M = 2+ गोले रंगे | S = खुरचा हुआ गोला")
+            valid_choices = ["0", "1", "2", "3", "4", "M", "S"]
             updated_omr = dict(st.session_state.scanned_omr)
 
             for block_start in range(1, 151, 30):
@@ -479,15 +440,13 @@ if st.session_state.paper:
                 (f"Language-II: {clean_lang2} (Q.121-150)", f"भाषा-II: {clean_lang2} (Q. 121–150)", 121, 150),
             ]
 
-        multiple_qs, scratched_qs, doubtful_qs = [], [], []
+        multiple_qs, scratched_qs = [], []
         for q in range(1, 151):
             val = omr_answers.get(q, "0")
             if val == "M":
                 multiple_qs.append(str(q))
             elif val == "S":
                 scratched_qs.append(str(q))
-            elif val == "D":
-                doubtful_qs.append(str(q))
 
         st.success(f"✅ मूल्यांकन तैयार है! (Set: {set_code} | Lang-1: {clean_lang1} | Lang-2: {clean_lang2})")
 
@@ -528,12 +487,9 @@ if st.session_state.paper:
         if scratched_qs:
             st.error(f"🚫 **खुरचा / मिटाया हुआ गोला (Scratched/Erased):** प्रश्न संख्या **{', '.join(scratched_qs)}** पर ब्लेड/नाखून से गोला खुरचा या मिटाया गया है, इसलिए इसे अमान्य माना गया है (0 अंक)।")
             english_notes.append(f"- Scratched/Erased bubble detected on Q.No: {', '.join(scratched_qs)} (Invalid / 0 Marks)")
-        if doubtful_qs:
-            st.info(f"🔍 **अधूरा / हल्का गोला (1/3 से कम संदिग्ध):** प्रश्न संख्या **{', '.join(doubtful_qs)}** पर गोला अधूरा या बहुत हल्का रंगा गया है (संदिग्ध), इसलिए इसे काउंट नहीं किया गया है।")
-            english_notes.append(f"- Partial/Doubtful shading (<1/3) on Q.No: {', '.join(doubtful_qs)} (Not counted)")
-        if not (multiple_qs or scratched_qs or doubtful_qs):
-            st.info("✅ आपकी OMR शीट में कोई भी दोहरा (Multiple), खुरचा हुआ (Scratched) या अधूरा गोला नहीं पाया गया।")
-            english_notes.append("- Clean OMR: No multiple, scratched, or partial bubbles detected.")
+        if not (multiple_qs or scratched_qs):
+            st.info("✅ आपकी OMR शीट में कोई भी दोहरा (Multiple) या खुरचा हुआ (Scratched) गोला नहीं पाया गया।")
+            english_notes.append("- Clean OMR: No multiple or scratched bubbles detected.")
 
         card_bytes = generate_watermarked_scorecard(
             st.session_state.paper, set_code, clean_lang1, clean_lang2,
@@ -576,8 +532,6 @@ if st.session_state.paper:
                     status = "⚠️ 2+ गोले"
                 elif u_val == "S":
                     status = "🚫 खुरचा हुआ"
-                elif u_val == "D":
-                    status = "🔍 अधूरा गोला"
                 elif int(u_val) in valid_set:
                     status = "✅ सही"
                 else:

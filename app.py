@@ -112,7 +112,6 @@ def scan_cbse_official_omr(file_bytes):
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
 
-    # Step 1: Detect the exact 001-150 Answer Grid Box
     _, bin_edges = cv2.threshold(gray, 165, 255, cv2.THRESH_BINARY_INV)
     contours, _ = cv2.findContours(bin_edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
@@ -128,23 +127,22 @@ def scan_cbse_official_omr(file_bytes):
 
     if answer_box is not None:
         bx, by, bw, bh = answer_box
+        # Add 6px safety margin on right so bubble (4) of column 5 (Q121-150) is never clipped
+        bw = min(w - bx, bw + 6)
     else:
-        bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.678), int(h * 0.546)
+        bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.684), int(h * 0.546)
 
     roi_gray = gray[by:by + bh, bx:bx + bw]
     rh, rw = roi_gray.shape
 
-    # Normalize illumination and extract solid ink inside bubbles
     bg = cv2.GaussianBlur(roi_gray, (41, 41), 0)
     norm = cv2.divide(roi_gray, bg, scale=255)
     _, ink = cv2.threshold(norm, 192, 255, cv2.THRESH_BINARY_INV)
 
-    # Remove horizontal and vertical table borders
     h_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, rw // 18), 1)))
     v_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, rh // 18))))
     clean_ink = cv2.subtract(ink, cv2.bitwise_or(h_lines, v_lines))
 
-    # Detect actual circle centers inside the locked answer grid
     edges = cv2.Canny(norm, 45, 140)
     cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     min_d = max(10, int(rw * 0.015))
@@ -157,7 +155,6 @@ def scan_cbse_official_omr(file_bytes):
             if cy_pt > rh * 0.035:
                 detected_circles.append((x + cw / 2.0, cy_pt))
 
-    # Lock exact Y-span of the 30 rows using detected circles
     if len(detected_circles) >= 60:
         ys = sorted([p[1] for p in detected_circles])
         first_row_y = float(np.percentile(ys, 1.5))
@@ -173,20 +170,22 @@ def scan_cbse_official_omr(file_bytes):
     cv2.rectangle(preview_img, (bx, by), (bx + bw, by + bh), (255, 0, 0), 3)
 
     raw_scores = {}
+    raw_stds = {}
     bubble_coords = {}
     snap_radius_sq = (max(8, int(rw * 0.014))) ** 2
     sample_rad = max(5, int(min(col_w * 0.085, row_step * 0.34)))
 
     for col_idx in range(5):
         col_left = col_idx * col_w
-        first_b_x = col_left + col_w * 0.382
-        b_step_x = (col_w * 0.545) / 3.0
+        first_b_x = col_left + col_w * 0.380
+        b_step_x = (col_w * 0.542) / 3.0
 
         for row_idx in range(30):
             q_num = col_idx * 30 + row_idx + 1
             est_y = first_row_y + row_idx * row_step
 
             row_vals = []
+            row_std_list = []
             row_pts = []
             for opt_idx in range(4):
                 est_x = first_b_x + opt_idx * b_step_x
@@ -198,27 +197,34 @@ def scan_cbse_official_omr(file_bytes):
                         cx, cy = nearest
 
                 icx, icy = int(round(cx)), int(round(cy))
-                patch = clean_ink[max(0, icy - sample_rad):min(rh, icy + sample_rad + 1), max(0, icx - sample_rad):min(rw, icx + sample_rad + 1)]
+                y_a, y_b = max(0, icy - sample_rad), min(rh, icy + sample_rad + 1)
+                x_a, x_b = max(0, icx - sample_rad), min(rw, icx + sample_rad + 1)
+                patch = clean_ink[y_a:y_b, x_a:x_b]
+                raw_patch = roi_gray[y_a:y_b, x_a:x_b]
+
                 ratio = (np.count_nonzero(patch) / float(patch.size)) if patch.size > 0 else 0.0
+                std_v = float(np.std(raw_patch)) if raw_patch.size > 0 else 0.0
                 row_vals.append(ratio)
+                row_std_list.append(std_v)
                 row_pts.append((bx + icx, by + icy))
 
             raw_scores[q_num] = row_vals
+            raw_stds[q_num] = row_std_list
             bubble_coords[q_num] = row_pts
 
-    # Updated sensitive thresholds so lightly shaded bubbles (>1/3) are also accurately counted
     all_max = [max(v) for v in raw_scores.values()]
     all_min = [min(v) for v in raw_scores.values()]
     empty_base = float(np.median(all_min))
     filled_med = float(np.percentile(all_max, 55))
 
-    filled_thresh = max(empty_base + 0.09, (empty_base + filled_med) * 0.34)
+    filled_thresh = max(empty_base + 0.08, (empty_base + filled_med) * 0.32)
     partial_thresh = empty_base + (filled_thresh - empty_base) * 0.65
 
     omr_results = {}
     draw_r = max(6, int(rw * 0.011))
     for q_num in range(1, 151):
         vals = raw_scores[q_num]
+        stds = raw_stds[q_num]
         pts = bubble_coords[q_num]
         s_vals = sorted(vals, reverse=True)
         top1, top2 = s_vals[0], s_vals[1]
@@ -226,15 +232,23 @@ def scan_cbse_official_omr(file_bytes):
         dark_opts = [i + 1 for i, v in enumerate(vals) if v >= filled_thresh]
         partial_opts = [i + 1 for i, v in enumerate(vals) if partial_thresh <= v < filled_thresh]
 
-        if len(dark_opts) >= 2 and top2 >= (filled_thresh + 0.05):
+        # Detect scratched/erased bubble: either one dark + one half-erased mark, OR 2 marks where one has rough scratched texture
+        is_scratched = False
+        if len(dark_opts) == 1 and (top2 >= empty_base + 0.075):
+            is_scratched = True
+        elif len(dark_opts) == 2 and (top1 - top2) > 0.14:
+            is_scratched = True
+
+        if len(dark_opts) >= 2 and not is_scratched:
             omr_results[q_num] = "M"
             for opt in dark_opts:
                 cv2.circle(preview_img, pts[opt - 1], draw_r, (0, 165, 255), 2)
-        elif len(dark_opts) == 1 and len(partial_opts) >= 1 and (top2 >= empty_base + 0.13):
+        elif is_scratched:
             omr_results[q_num] = "S"
-            cv2.circle(preview_img, pts[int(np.argmax(vals))], draw_r, (0, 0, 255), 2)
-        elif len(dark_opts) >= 1:
-            best_opt = int(np.argmax(vals)) + 1
+            for opt in dark_opts:
+                cv2.circle(preview_img, pts[opt - 1], draw_r, (0, 0, 255), 2)
+        elif len(dark_opts) == 1:
+            best_opt = dark_opts[0]
             omr_results[q_num] = str(best_opt)
             cv2.circle(preview_img, pts[best_opt - 1], draw_r, (0, 200, 0), 2)
         elif len(partial_opts) >= 1:

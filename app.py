@@ -185,10 +185,11 @@ def extract_omr_question_by_question(file_bytes, filename):
 
     bg = cv2.GaussianBlur(roi_gray, (41, 41), 0)
     norm = cv2.divide(roi_gray, bg, scale=255)
-    inv_gray = 255 - norm
+    _, ink_bin = cv2.threshold(norm, 190, 255, cv2.THRESH_BINARY_INV)
 
-    _, ink_bin = cv2.threshold(norm, 185, 255, cv2.THRESH_BINARY_INV)
+    h_lines = cv2.morphologyEx(ink_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, rw // 18), 1)))
     v_lines = cv2.morphologyEx(ink_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(30, rh // 12))))
+    clean_ink = cv2.subtract(ink_bin, cv2.bitwise_or(h_lines, v_lines))
     col_bounds = detect_five_column_bounds(v_lines, rw)
 
     edges = cv2.Canny(norm, 45, 140)
@@ -200,14 +201,20 @@ def extract_omr_question_by_question(file_bytes, filename):
         x, y, cw, ch = cv2.boundingRect(c)
         if min_d <= cw <= max_d and min_d <= ch <= max_d and 0.78 <= (cw / float(ch)) <= 1.28:
             cy_pt = y + ch / 2.0
-            if cy_pt > rh * 0.045:
+            if cy_pt > rh * 0.035:
                 detected_circles.append((x + cw / 2.0, cy_pt))
 
-    first_row_y = rh * 0.068
-    last_row_y = rh * 0.974
-    row_step = (last_row_y - first_row_y) / 29.0
+    if len(detected_circles) >= 60:
+        ys = sorted([p[1] for p in detected_circles])
+        first_row_y = float(np.percentile(ys, 1.5))
+        last_row_y = float(np.percentile(ys, 98.5))
+        row_step = (last_row_y - first_row_y) / 29.0
+    else:
+        first_row_y = rh * 0.052
+        last_row_y = rh * 0.975
+        row_step = (last_row_y - first_row_y) / 29.0
 
-    snap_radius_sq = (max(6, int(row_step * 0.38))) ** 2
+    snap_radius_sq = (max(8, int(rw * 0.014))) ** 2
     sample_rad = max(5, int(min((rw / 5.0) * 0.09, row_step * 0.35)))
 
     recorded_responses = {}
@@ -223,7 +230,7 @@ def extract_omr_question_by_question(file_bytes, filename):
         b_step_x = (c_width * 0.540) / 3.0
         est_y = first_row_y + row_idx * row_step
 
-        opt_darkness = []
+        opt_fill_ratios = []
         for opt_idx in range(4):
             est_x = first_b_x + opt_idx * b_step_x
             cx, cy = est_x, est_y
@@ -236,25 +243,25 @@ def extract_omr_question_by_question(file_bytes, filename):
             icx, icy = int(round(cx)), int(round(cy))
             y_a, y_b = max(0, icy - sample_rad), min(rh, icy + sample_rad + 1)
             x_a, x_b = max(0, icx - sample_rad), min(rw, icx + sample_rad + 1)
-            patch = inv_gray[y_a:y_b, x_a:x_b]
+            patch = clean_ink[y_a:y_b, x_a:x_b]
 
-            score = float(np.mean(patch)) if patch.size > 0 else 0.0
-            opt_darkness.append(score)
+            fill_ratio = (np.count_nonzero(patch) / float(patch.size)) if patch.size > 0 else 0.0
+            opt_fill_ratios.append(fill_ratio)
 
-        sorted_scores = sorted(opt_darkness, reverse=True)
-        highest = sorted_scores[0]
-        second = sorted_scores[1]
-        lowest = sorted_scores[3]
+        sorted_ratios = sorted(opt_fill_ratios, reverse=True)
+        highest = sorted_ratios[0]
+        second = sorted_ratios[1]
+        empty_base = sorted_ratios[3]
 
-        gain1 = highest - lowest
-        gain2 = second - lowest
+        # Count how many bubbles in this question are shaded above 0.24 fill ratio
+        shaded_count = sum(1 for r in opt_fill_ratios if (r - empty_base) >= 0.20)
 
-        if gain1 < 7.5:
+        if (highest - empty_base) < 0.065:
             recorded_responses[q_num] = "0"
-        elif gain2 >= 20.0 and (gain2 >= gain1 * 0.50):
+        elif shaded_count >= 2 or (second - empty_base) >= 0.22:
             recorded_responses[q_num] = "M"
         else:
-            chosen_opt = int(np.argmax(opt_darkness)) + 1
+            chosen_opt = int(np.argmax(opt_fill_ratios)) + 1
             recorded_responses[q_num] = str(chosen_opt)
 
     return recorded_responses

@@ -7,6 +7,7 @@ from pypdf import PdfReader
 import io
 import re
 import base64
+import textwrap
 from datetime import datetime
 
 DISPLAY_IDENTITY = "Ayaz Asif from West Champaran Bettiah (8271515083)"
@@ -111,7 +112,7 @@ def scan_cbse_official_omr(file_bytes):
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
 
-    # Step 1: Detect the exact 001-150 Answer Grid Box (strictly below Roll No. section y > 0.25*h, x > 0.18*w)
+    # Step 1: Detect the exact 001-150 Answer Grid Box
     _, bin_edges = cv2.threshold(gray, 165, 255, cv2.THRESH_BINARY_INV)
     contours, _ = cv2.findContours(bin_edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
@@ -120,7 +121,6 @@ def scan_cbse_official_omr(file_bytes):
     for c in contours:
         x, y, bw, bh = cv2.boundingRect(c)
         area = bw * bh
-        # In CBSE OMR, the 001-150 box starts around x=23%..26%, y=29%..33%, width=64%..72%, height=52%..60%
         if (0.58 * w <= bw <= 0.76 * w) and (0.48 * h <= bh <= 0.64 * h) and (0.18 * w <= x <= 0.30 * w) and (0.26 * h <= y <= 0.36 * h):
             if area > best_area:
                 best_area = area
@@ -129,7 +129,6 @@ def scan_cbse_official_omr(file_bytes):
     if answer_box is not None:
         bx, by, bw, bh = answer_box
     else:
-        # Exact calibrated ratios measured directly from CBSE OMR layout
         bx, by, bw, bh = int(w * 0.238), int(h * 0.312), int(w * 0.678), int(h * 0.546)
 
     roi_gray = gray[by:by + bh, bx:bx + bw]
@@ -138,15 +137,15 @@ def scan_cbse_official_omr(file_bytes):
     # Normalize illumination and extract solid ink inside bubbles
     bg = cv2.GaussianBlur(roi_gray, (41, 41), 0)
     norm = cv2.divide(roi_gray, bg, scale=255)
-    _, ink = cv2.threshold(norm, 188, 255, cv2.THRESH_BINARY_INV)
+    _, ink = cv2.threshold(norm, 192, 255, cv2.THRESH_BINARY_INV)
 
     # Remove horizontal and vertical table borders
     h_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, rw // 18), 1)))
     v_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, rh // 18))))
     clean_ink = cv2.subtract(ink, cv2.bitwise_or(h_lines, v_lines))
 
-    # Detect exact circle centers inside the locked answer grid for sub-pixel snapping
-    edges = cv2.Canny(norm, 50, 150)
+    # Detect actual circle centers inside the locked answer grid
+    edges = cv2.Canny(norm, 45, 140)
     cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     min_d = max(10, int(rw * 0.015))
     max_d = max(24, int(rw * 0.032))
@@ -154,31 +153,39 @@ def scan_cbse_official_omr(file_bytes):
     for c in cnts:
         x, y, cw, ch = cv2.boundingRect(c)
         if min_d <= cw <= max_d and min_d <= ch <= max_d and 0.78 <= (cw / float(ch)) <= 1.28:
-            detected_circles.append((x + cw / 2.0, y + ch / 2.0))
+            cy_pt = y + ch / 2.0
+            # Exclude top header text strip
+            if cy_pt > rh * 0.035:
+                detected_circles.append((x + cw / 2.0, cy_pt))
 
-    # Inside the 001-150 box: top header ("Q.No. | Response") takes ~3.6% of box height
-    header_h = rh * 0.036
-    body_h = rh - header_h
+    # Lock exact Y-span of the 30 rows using detected circles (eliminates bottom drift!)
+    if len(detected_circles) >= 60:
+        ys = sorted([p[1] for p in detected_circles])
+        first_row_y = float(np.percentile(ys, 1.5))
+        last_row_y = float(np.percentile(ys, 98.5))
+        row_step = (last_row_y - first_row_y) / 29.0
+    else:
+        first_row_y = rh * 0.052
+        last_row_y = rh * 0.975
+        row_step = (last_row_y - first_row_y) / 29.0
+
     col_w = rw / 5.0
-    row_h = body_h / 30.0
-
     preview_img = img.copy()
     cv2.rectangle(preview_img, (bx, by), (bx + bw, by + bh), (255, 0, 0), 3)
 
     raw_scores = {}
     bubble_coords = {}
-    snap_radius_sq = (max(6, int(rw * 0.011))) ** 2
-    sample_rad = max(4, int(min(col_w * 0.08, row_h * 0.30)))
+    snap_radius_sq = (max(8, int(rw * 0.014))) ** 2
+    sample_rad = max(5, int(min(col_w * 0.085, row_step * 0.34)))
 
     for col_idx in range(5):
         col_left = col_idx * col_w
-        # Inside each column: left 31% is Q.No (001-030), right 69% holds bubbles (1), (2), (3), (4)
         first_b_x = col_left + col_w * 0.382
         b_step_x = (col_w * 0.545) / 3.0
 
         for row_idx in range(30):
             q_num = col_idx * 30 + row_idx + 1
-            est_y = header_h + (row_idx + 0.5) * row_h
+            est_y = first_row_y + row_idx * row_step
 
             row_vals = []
             row_pts = []
@@ -204,10 +211,11 @@ def scan_cbse_official_omr(file_bytes):
     all_max = [max(v) for v in raw_scores.values()]
     all_min = [min(v) for v in raw_scores.values()]
     empty_base = float(np.median(all_min))
-    filled_med = float(np.percentile(all_max, 60))
+    filled_med = float(np.percentile(all_max, 55))
 
-    filled_thresh = max(empty_base + 0.20, (empty_base + filled_med) * 0.52)
-    partial_thresh = empty_base + (filled_thresh - empty_base) * 0.50
+    # Generous threshold so all >1/3 shaded bubbles are counted accurately without false 'D' flags
+    filled_thresh = max(empty_base + 0.14, (empty_base + filled_med) * 0.44)
+    partial_thresh = empty_base + (filled_thresh - empty_base) * 0.55
 
     omr_results = {}
     draw_r = max(6, int(rw * 0.011))
@@ -220,11 +228,11 @@ def scan_cbse_official_omr(file_bytes):
         dark_opts = [i + 1 for i, v in enumerate(vals) if v >= filled_thresh]
         partial_opts = [i + 1 for i, v in enumerate(vals) if partial_thresh <= v < filled_thresh]
 
-        if len(dark_opts) >= 2 and top2 >= (filled_thresh + 0.04):
+        if len(dark_opts) >= 2 and top2 >= (filled_thresh + 0.05):
             omr_results[q_num] = "M"
             for opt in dark_opts:
                 cv2.circle(preview_img, pts[opt - 1], draw_r, (0, 165, 255), 2)
-        elif len(dark_opts) == 1 and len(partial_opts) >= 1 and (top2 >= empty_base + 0.14):
+        elif len(dark_opts) == 1 and len(partial_opts) >= 1 and (top2 >= empty_base + 0.13):
             omr_results[q_num] = "S"
             cv2.circle(preview_img, pts[int(np.argmax(vals))], draw_r, (0, 0, 255), 2)
         elif len(dark_opts) >= 1:
@@ -237,7 +245,6 @@ def scan_cbse_official_omr(file_bytes):
         else:
             omr_results[q_num] = "0"
 
-    # Crop preview strictly around the 001-150 answer grid
     py1, py2 = max(0, by - 25), min(h, by + bh + 25)
     px1, px2 = max(0, bx - 25), min(w, bx + bw + 25)
     grid_preview = preview_img[py1:py2, px1:px2]
@@ -245,9 +252,12 @@ def scan_cbse_official_omr(file_bytes):
     return omr_results, p_buf.tobytes()
 
 def generate_watermarked_scorecard(paper_name, set_code, lang1, lang2, rows_data, total_att, total_corr, total_inc, notes_list):
+    wrapped_notes = []
+    for note in notes_list:
+        wrapped_notes.extend(textwrap.wrap(note, width=88))
+
     width = 1000
-    note_lines = len(notes_list)
-    height = 730 + (note_lines * 36)
+    height = 730 + (len(wrapped_notes) * 32)
     img = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(img)
 
@@ -295,9 +305,9 @@ def generate_watermarked_scorecard(paper_name, set_code, lang1, lang2, rows_data
     y += 72
     draw.text((42, y), "IMPORTANT EVALUATION NOTES (OMR AUDIT):", fill="#b91c1c", font=font_note_h)
     y += 30
-    for note in notes_list:
-        draw.text((52, y), f"- {note}", fill="#1f2937", font=font_note)
-        y += 32
+    for w_line in wrapped_notes:
+        draw.text((52, y), w_line, fill="#1f2937", font=font_note)
+        y += 28
 
     draw.line([(40, height - 68), (width - 40, height - 68)], fill="#cbd5e1", width=1)
     draw.text((42, height - 54), f"Official Web Copy - {DISPLAY_IDENTITY}", fill="#374151", font=font_foot)
@@ -494,16 +504,16 @@ if st.session_state.paper:
         english_notes = []
         if multiple_qs:
             st.warning(f"⚠️ **एक से अधिक गोले (2 या 3 गोले):** प्रश्न संख्या **{', '.join(multiple_qs)}** पर एक से अधिक गोले रंगे गए हैं, इसलिए आयोग के नियमनुसार इन्हें काउंट नहीं किया गया है (0 अंक)।")
-            english_notes.append(f"Multiple bubbles filled on Q.No: {', '.join(multiple_qs)} (Not counted / 0 Marks)")
+            english_notes.append(f"- Multiple bubbles filled on Q.No: {', '.join(multiple_qs)} (Not counted / 0 Marks)")
         if scratched_qs:
             st.error(f"🚫 **खुरचा / मिटाया हुआ गोला (Scratched/Erased):** प्रश्न संख्या **{', '.join(scratched_qs)}** पर ब्लेड/नाखून से गोला खुरचा या मिटाया गया है, इसलिए इसे अमान्य माना गया है (0 अंक)।")
-            english_notes.append(f"Scratched/Erased bubble detected on Q.No: {', '.join(scratched_qs)} (Invalid / 0 Marks)")
+            english_notes.append(f"- Scratched/Erased bubble detected on Q.No: {', '.join(scratched_qs)} (Invalid / 0 Marks)")
         if doubtful_qs:
             st.info(f"🔍 **अधूरा / हल्का गोला (1/3 से कम संदिग्ध):** प्रश्न संख्या **{', '.join(doubtful_qs)}** पर गोला अधूरा या बहुत हल्का रंगा गया है (संदिग्ध), इसलिए इसे काउंट नहीं किया गया है।")
-            english_notes.append(f"Partial/Doubtful shading (<1/3) on Q.No: {', '.join(doubtful_qs)} (Not counted)")
+            english_notes.append(f"- Partial/Doubtful shading (<1/3) on Q.No: {', '.join(doubtful_qs)} (Not counted)")
         if not (multiple_qs or scratched_qs or doubtful_qs):
             st.info("✅ आपकी OMR शीट में कोई भी दोहरा (Multiple), खुरचा हुआ (Scratched) या अधूरा गोला नहीं पाया गया।")
-            english_notes.append("Clean OMR: No multiple, scratched, or partial bubbles detected.")
+            english_notes.append("- Clean OMR: No multiple, scratched, or partial bubbles detected.")
 
         card_bytes = generate_watermarked_scorecard(
             st.session_state.paper, set_code, clean_lang1, clean_lang2,
